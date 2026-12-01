@@ -7,9 +7,9 @@ use super::{
     is_safe_cdp_websocket_url, normalize_injection_model_slug,
     refresh_request_token_from_cdp_response, remote_debugging_port_from_command_line,
     sanitize_cdp_headers, selected_model_from_cdp_response, should_capture_cdp_response_body,
-    supports_bind_account, AuthPageSnapshot, CdpTarget, DeepSeekBalanceSnapshot,
-    InjectionBadgeKind, InjectionBalanceLine, InjectionGrokQuotaLine, QuotaPlanSummary,
-    QuotaResponse, AUTH_DIAGNOSTIC_SCRIPT,
+    supports_bind_account, t3code_api_service_quota_windows, AuthPageSnapshot, CdpTarget,
+    DeepSeekBalanceSnapshot, InjectionBadgeKind, InjectionBalanceLine, InjectionGrokQuotaLine,
+    QuotaPlanSummary, QuotaResponse, AUTH_DIAGNOSTIC_SCRIPT,
 };
 use crate::models::codex::{CodexAccount, CodexApiProviderMode, CodexTokens};
 use crate::modules::codex_account::{
@@ -75,9 +75,42 @@ fn only_api_service_binding_supports_quota_injection() {
 }
 
 #[test]
+fn t3code_api_service_quota_keeps_cumulative_windows_only() {
+    let windows = |data| {
+        let quota = serde_json::from_value::<QuotaResponse>(data)
+            .unwrap()
+            .normalize_empty_pool();
+        serde_json::to_value(t3code_api_service_quota_windows(&quota)).unwrap()
+    };
+    assert_eq!(
+        windows(json!({
+            "accountCount": 2,
+            "remainingPercent": 199,
+            "fiveHourRemainingPercent": 199,
+            "weeklyRemainingPercent": 178,
+            "fiveHourCapacityPercent": 200,
+        })),
+        json!([
+            {"id": "5h", "label": "5h", "remainingPercent": 199},
+            {"id": "weekly", "label": "7d", "remainingPercent": 178},
+        ])
+    );
+    assert_eq!(
+        windows(json!({"weeklyRemainingPercent": 0})),
+        json!([{"id": "weekly", "label": "7d", "remainingPercent": 0}])
+    );
+    assert_eq!(
+        windows(json!({"accountCount": 0, "fiveHourRemainingPercent": 100})),
+        json!([])
+    );
+}
+
+#[test]
 fn deepseek_script_controls_official_picker_and_returns_pending_model() {
     let payload = json!({
         "selectedModel": "deepseek-v4-flash",
+        "defaultReasoningEffort": "max",
+        "reasoningLevels": ["low", "high", "max"],
         "models": [
             { "id": "deepseek-v4-flash", "name": "DeepSeek-V4-Flash", "vision": true },
             { "id": "deepseek-v4-pro", "name": "DeepSeek-V4-Pro", "vision": false }
@@ -93,12 +126,13 @@ fn deepseek_script_controls_official_picker_and_returns_pending_model() {
     assert!(script.contains("list-models-for-host"));
     assert!(script.contains("model/list"));
     assert!(script.contains("deepseek-official-picker"));
-    assert!(script.contains("const reasoningLevels = [\"low\", \"high\", \"max\"]"));
+    assert!(script.contains("\"defaultReasoningEffort\":\"max\""));
+    assert!(script.contains("item.default_reasoning_level = defaultReasoningEffort"));
     assert!(script.contains("supported_reasoning_levels = levels"));
     assert!(script.contains("supportedReasoningEfforts = levels"));
     assert!(script.contains("applyVisionMetadata"));
     assert!(script.contains("item.input_modalities = modalities"));
-    assert!(script.contains("item.supports_image_detail_original = supportsImage"));
+    assert!(script.contains("item.supports_image_detail_original = false"));
     assert!(script.contains("\"vision\":true"));
     // 模型列表判定必须严格，否则会把队列/线程等 data 数组当成模型列表改写。
     assert!(script.contains("typeof item.slug !== \"string\""));
@@ -289,6 +323,7 @@ fn custom_script_renders_weekly_and_optional_five_hour_fields() {
             available_account_count: Some(12),
             abnormal_account_count: Some(2),
             cooldown_account_count: Some(0),
+            provider_quotas: vec![],
             plans: vec![QuotaPlanSummary {
                 plan: "PLUS".to_string(),
                 official: false,
@@ -701,19 +736,15 @@ fn five_hour_only_quota_is_not_relabelled_as_weekly() {
 }
 
 #[test]
-fn empty_pool_quota_keeps_zero_windows_and_account_detail_counts() {
+fn empty_pool_quota_displays_unknown_windows_and_keeps_account_detail_counts() {
     let quota = QuotaResponse::empty_pool();
     assert_eq!(quota.account_count, Some(0));
-    assert_eq!(quota.five_hour_remaining_percent, Some(0));
-    assert_eq!(quota.weekly_remaining_percent, Some(0));
-    assert_eq!(quota.five_hour_capacity_percent, Some(0));
-    assert_eq!(quota.weekly_capacity_percent, Some(0));
 
     let script = api_service_script(&quota, &[], &[], InjectionBadgeKind::CodexQuota, None);
     assert!(script.contains("const accountCount = 0"));
-    assert!(script.contains("const fiveHourPercent = 0"));
-    assert!(script.contains("const weeklyPercent = 0"));
-    // 空池保留零额度；底部不再单独显示账号数，详情保留可用账号统计。
+    assert!(script.contains("const fiveHourPercent = null"));
+    assert!(script.contains("const weeklyPercent = null"));
+    // 额度栏展示未知，详情仍保留真实的账号统计。
     let summary = script
         .split("const fields = [];")
         .nth(1)
@@ -728,16 +759,31 @@ fn empty_pool_quota_keeps_zero_windows_and_account_detail_counts() {
 }
 
 #[test]
-fn empty_pool_response_normalizes_missing_window_values_to_zero() {
-    // The sidecar omits its empty plans list and absent window values.
-    let quota: QuotaResponse = serde_json::from_value(json!({"accountCount": 0})).unwrap();
+fn empty_pool_response_clears_zero_placeholders_and_preserves_real_exhaustion() {
+    let quota: QuotaResponse = serde_json::from_value(json!({
+        "accountCount": 0, "fiveHourRemainingPercent": 0, "weeklyRemainingPercent": 0,
+        "fiveHourCapacityPercent": 0, "weeklyCapacityPercent": 0,
+    })).unwrap();
     let quota = quota.normalize_empty_pool();
 
     assert_eq!(quota.account_count, Some(0));
-    assert_eq!(quota.five_hour_remaining_percent, Some(0));
-    assert_eq!(quota.weekly_remaining_percent, Some(0));
-    assert_eq!(quota.five_hour_capacity_percent, Some(0));
-    assert_eq!(quota.weekly_capacity_percent, Some(0));
+    assert_eq!(quota.five_hour_remaining_percent, None);
+    assert_eq!(quota.weekly_remaining_percent, None);
+    assert_eq!(quota.five_hour_capacity_percent, None);
+    assert_eq!(quota.weekly_capacity_percent, None);
+    let exhausted: QuotaResponse = serde_json::from_value(json!({
+        "accountCount": 1, "fiveHourRemainingPercent": 0, "weeklyRemainingPercent": 0,
+    })).unwrap();
+    let script = api_service_script(
+        &exhausted.normalize_empty_pool(), &[], &[], InjectionBadgeKind::CodexQuota, None,
+    );
+    assert!(script.contains("const fiveHourPercent = 0"));
+    assert!(script.contains("const weeklyPercent = 0"));
+    let provider_only: QuotaResponse = serde_json::from_value(json!({
+        "accountCount": 0,
+        "providerQuotas": [{"name": "Fixture relay", "remaining": 94, "total": 100, "unit": "%", "unlimited": false, "status": "ready"}],
+    })).unwrap();
+    assert_eq!(provider_only.normalize_empty_pool().provider_quotas[0].name, "Fixture relay");
 }
 
 #[test]

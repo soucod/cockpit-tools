@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -59,52 +59,121 @@ fn build_temp_file_path(parent: &Path, target: &Path, suffix: &str) -> PathBuf {
     ))
 }
 
-fn unique_timestamp_nanos() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-}
+const QUARANTINE_RETENTION: usize = 5;
 
 pub fn quarantine_file(path: &Path, reason: &str) -> Result<Option<PathBuf>, String> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let parent = path.parent().ok_or("无法定位目标目录")?;
+    let lock = path_write_lock(path)?;
+    let _guard = lock.lock().map_err(|_| "文件写入锁已损坏".to_string())?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
         .and_then(|item| item.to_str())
         .ok_or_else(|| format!("无法解析目标文件名: {}", path.display()))?;
-    let safe_reason = reason
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>();
-    let quarantine_path = parent.join(format!(
-        "{}.{}.{}",
-        file_name,
-        safe_reason,
-        unique_timestamp_nanos()
-    ));
-    let prefix = format!("{}.{}.", file_name, safe_reason);
+    let safe_reason = reason.replace(
+        |ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'),
+        "-",
+    );
+    let prefix = format!("{file_name}.{safe_reason}.");
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let suffix = format!("{timestamp}-{}", uuid::Uuid::new_v4());
+    let quarantine_path = parent.join(format!("{prefix}{suffix}"));
+
+    match fs::rename(path, &quarantine_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format_io_error("隔离损坏文件", path, &error)),
+    }
+
+    // Symlinks and unrelated files with the same prefix do not belong to this history.
+    let mut history = Vec::new();
     if let Ok(entries) = fs::read_dir(parent) {
         for entry in entries.flatten() {
-            let candidate = entry.path();
-            let Some(name) = candidate.file_name().and_then(|value| value.to_str()) else {
+            let name = entry.file_name();
+            let Some(candidate_suffix) = name.to_str().and_then(|name| name.strip_prefix(&prefix))
+            else {
                 continue;
             };
-            if name.starts_with(&prefix) && candidate != quarantine_path {
-                let _ = fs::remove_file(candidate);
+            let (candidate_timestamp, id) = candidate_suffix
+                .split_once('-')
+                .map_or((candidate_suffix, None), |(timestamp, id)| (timestamp, Some(id)));
+            let Ok(candidate_timestamp) = candidate_timestamp.parse::<u128>() else {
+                continue;
+            };
+            if candidate_suffix == suffix || id.is_some_and(|id| uuid::Uuid::parse_str(id).is_err())
+            {
+                continue;
             }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            history.push((metadata.modified().ok(), candidate_timestamp, entry.path()));
         }
     }
-    fs::rename(path, &quarantine_path).map_err(|e| format_io_error("隔离损坏文件", path, &e))?;
-    Ok(Some(quarantine_path))
+
+    // Use the same survivor order in concurrent quarantines, even if an
+    // earlier isolation has a later timestamp due to a clock adjustment.
+    for (_, candidate_timestamp, candidate) in &history {
+        if !quarantine_contents_equal(&quarantine_path, candidate).unwrap_or(false) {
+            continue;
+        }
+        let (keep, duplicate) =
+            if (*candidate_timestamp, candidate.as_path()) < (timestamp, quarantine_path.as_path())
+            {
+                (candidate, &quarantine_path)
+            } else {
+                (&quarantine_path, candidate)
+            };
+        if fs::remove_file(duplicate).is_ok() {
+            return Ok(Some(keep.clone()));
+        }
+    }
+
+    let Ok(modified) = fs::metadata(&quarantine_path).and_then(|metadata| metadata.modified()) else {
+        return Ok(Some(quarantine_path));
+    };
+    history.push((Some(modified), timestamp, quarantine_path.clone()));
+    history.sort_unstable_by(|a, b| b.cmp(a));
+    let mut retained = Some(quarantine_path);
+    for (modified, _, candidate) in history.into_iter().skip(QUARANTINE_RETENTION) {
+        if modified.is_some()
+            && fs::remove_file(&candidate).is_ok()
+            && retained.as_ref() == Some(&candidate)
+        {
+            retained = None;
+        }
+    }
+    Ok(retained)
+}
+
+fn quarantine_contents_equal(left: &Path, right: &Path) -> std::io::Result<bool> {
+    let mut left = fs::File::open(left)?;
+    let mut right = fs::File::open(right)?;
+    let mut remaining = left.metadata()?.len();
+    if right.metadata()?.len() != remaining {
+        return Ok(false);
+    }
+    let mut left_buffer = [0; 8192];
+    let mut right_buffer = [0; 8192];
+    while remaining != 0 {
+        let count = remaining.min(left_buffer.len() as u64) as usize;
+        left.read_exact(&mut left_buffer[..count])?;
+        right.read_exact(&mut right_buffer[..count])?;
+        if left_buffer[..count] != right_buffer[..count] {
+            return Ok(false);
+        }
+        remaining -= count as u64;
+    }
+    // Both files must still end at the length used for comparison.
+    Ok(left.read(&mut left_buffer[..1])? == 0 && right.read(&mut right_buffer[..1])? == 0)
 }
 
 fn is_json_path(path: &Path) -> bool {
@@ -164,6 +233,15 @@ fn write_string_atomic_internal(
     content: &str,
     create_backup: bool,
 ) -> Result<(), String> {
+    write_string_atomic_with_replace_filter(path, content, create_backup, |_| false).map(|_| ())
+}
+
+fn write_string_atomic_with_replace_filter(
+    path: &Path,
+    content: &str,
+    create_backup: bool,
+    defer_replace: impl FnOnce(&std::io::Error) -> bool,
+) -> Result<bool, String> {
     let parent = path.parent().ok_or("无法定位目标目录")?;
     fs::create_dir_all(parent).map_err(|e| format_io_error("创建目录", parent, &e))?;
 
@@ -192,10 +270,16 @@ fn write_string_atomic_internal(
     }
     if let Err(err) = fs::rename(&temp_path, path) {
         let _ = fs::remove_file(&temp_path);
+        if defer_replace(&err) {
+            crate::modules::logger::log_warn(&format!(
+                "已保留暂无法替换的配置文件: path={}, error={}", path.display(), err
+            ));
+            return Ok(false);
+        }
         return Err(format_io_error("替换文件", path, &err));
     }
 
-    Ok(())
+    Ok(true)
 }
 
 fn remove_secret_backup(path: &Path) -> Result<(), String> {
@@ -215,9 +299,13 @@ fn remove_secret_backup(path: &Path) -> Result<(), String> {
 }
 
 fn write_secret_string_atomic_internal(path: &Path, content: &str) -> Result<(), String> {
+    remove_secret_backup(path)?;
+    write_private_string_atomic_internal(path, content)
+}
+
+fn write_private_string_atomic_internal(path: &Path, content: &str) -> Result<(), String> {
     let parent = path.parent().ok_or("无法定位目标目录")?;
     fs::create_dir_all(parent).map_err(|e| format_io_error("创建目录", parent, &e))?;
-    remove_secret_backup(path)?;
     let temp_path = build_temp_file_path(parent, path, "secret-atomic");
     if let Err(err) = write_secret_temp_file(&temp_path, content) {
         let _ = fs::remove_file(&temp_path);
@@ -234,6 +322,22 @@ pub fn write_string_atomic(path: &Path, content: &str) -> Result<(), String> {
     let lock = path_write_lock(path)?;
     let _guard = lock.lock().map_err(|_| "文件写入锁已损坏".to_string())?;
     write_string_atomic_internal(path, content, true)
+}
+
+/// Write compatibility state without touching its existing backup if replacement is deferred.
+pub(crate) fn write_string_atomic_defer_windows_replace_denial(
+    path: &Path,
+    content: &str,
+) -> Result<bool, String> {
+    let lock = path_write_lock(path)?;
+    let _guard = lock.lock().map_err(|_| "文件写入锁已损坏".to_string())?;
+    write_string_atomic_with_replace_filter(path, content, false, |error| {
+        cfg!(target_os = "windows") && is_windows_replace_denial(error)
+    })
+}
+
+fn is_windows_replace_denial(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
 /// Read, merge and replace under the same path lock used by ordinary writers.
@@ -331,6 +435,35 @@ pub(crate) fn replace_secret_string_if_matches(
     expected: Option<&str>,
     replacement: Option<&str>,
 ) -> Result<bool, String> {
+    replace_string_if_matches_internal(path, expected, replacement, write_secret_string_atomic_internal)
+}
+
+/// Replace private settings without touching other tools' recovery backups.
+pub(crate) fn replace_private_string_if_matches(
+    path: &Path,
+    expected: Option<&str>,
+    replacement: Option<&str>,
+) -> Result<bool, String> {
+    replace_string_if_matches_internal(path, expected, replacement, write_private_string_atomic_internal)
+}
+
+/// Conditional ordinary-file replacement, including absent files, without
+/// creating, replacing or removing the application's own recovery backup.
+pub(crate) fn replace_string_if_matches(
+    path: &Path,
+    expected: Option<&str>,
+    replacement: Option<&str>,
+) -> Result<bool, String> {
+    replace_string_if_matches_internal(path, expected, replacement,
+        |path, content| write_string_atomic_internal(path, content, false))
+}
+
+fn replace_string_if_matches_internal(
+    path: &Path,
+    expected: Option<&str>,
+    replacement: Option<&str>,
+    write: impl FnOnce(&Path, &str) -> Result<(), String>,
+) -> Result<bool, String> {
     let lock = path_write_lock(path)?;
     let _guard = lock.lock().map_err(|_| "文件写入锁已损坏".to_string())?;
     let current = match fs::read_to_string(path) {
@@ -340,7 +473,7 @@ pub(crate) fn replace_secret_string_if_matches(
     };
     if current.as_deref() != expected { return Ok(false); }
     match replacement {
-        Some(content) => write_secret_string_atomic_internal(path, content)?,
+        Some(content) => write(path, content)?,
         None => match fs::remove_file(path) {
             Ok(()) => {},
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
@@ -449,7 +582,7 @@ pub fn parse_json_with_auto_restore<T: DeserializeOwned>(
 mod tests {
     use super::{
         build_backup_path, quarantine_file, remove_file_if_hash_matches, remove_file_locked,
-        restore_from_backup, write_secret_string_atomic, write_string_atomic,
+        replace_string_if_matches, restore_from_backup, write_secret_string_atomic, write_string_atomic,
         write_string_atomic_if_hash_matches,
     };
     use sha2::{Digest, Sha256};
@@ -465,6 +598,30 @@ mod tests {
             std::env::temp_dir().join(format!("{}_{}_{}", prefix, std::process::id(), unique));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn deferred_atomic_replace_leaves_the_previous_backup_and_cleans_the_temporary_file() {
+        let dir = make_temp_dir("atomic_deferred_replace");
+        let target = dir.join("state.json");
+        let backup = dir.join("state.json.bak");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("existing"), "keep").unwrap();
+        fs::write(&backup, "previous backup").unwrap();
+        assert!(super::write_string_atomic_with_replace_filter(&target, "{}", false, |_| false).is_err());
+        for code in [5, 32, 33] {
+            assert!(super::is_windows_replace_denial(&std::io::Error::from_raw_os_error(code)));
+        }
+        for code in [3, 80, 112] {
+            assert!(!super::is_windows_replace_denial(&std::io::Error::from_raw_os_error(code)));
+        }
+        assert!(!super::write_string_atomic_with_replace_filter(&target, "{}", false, |_| {
+            super::is_windows_replace_denial(&std::io::Error::from_raw_os_error(5))
+        }).unwrap());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "previous backup");
+        assert_eq!(fs::read_to_string(target.join("existing")).unwrap(), "keep");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -553,6 +710,24 @@ mod tests {
     }
 
     #[test]
+    fn conditional_ordinary_replace_keeps_native_backup_and_newer_edits() {
+        let dir = make_temp_dir("atomic_native_config_cas");
+        let path = dir.join("config.json");
+        let backup = build_backup_path(&path).unwrap();
+        fs::write(&backup, "native backup").unwrap();
+        assert!(replace_string_if_matches(&path, None, Some("initial")).unwrap());
+        assert!(!replace_string_if_matches(&path, None, Some("unexpected")).unwrap());
+        assert!(replace_string_if_matches(&path, Some("initial"), Some("updated")).unwrap());
+        assert!(!replace_string_if_matches(&path, Some("initial"), None).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "updated");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "native backup");
+        assert!(replace_string_if_matches(&path, Some("updated"), None).unwrap());
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "native backup");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn conditional_remove_keeps_replaced_marker() {
         let dir = make_temp_dir("atomic_remove_cas");
         let path = dir.join("logout.marker");
@@ -567,6 +742,44 @@ mod tests {
         );
         assert!(!path.exists());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn quarantine_history_keeps_distinct_copies_and_prunes_by_modification_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut history = Vec::new();
+        for (i, seconds) in [50, 40, 10, 30, 20, 60].into_iter().enumerate() {
+            let contents = format!("snapshot {i}");
+            fs::write(&path, &contents).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+                .unwrap();
+            let isolated = quarantine_file(&path, "invalid-json").unwrap().unwrap();
+            assert_eq!(fs::read_to_string(&isolated).unwrap(), contents);
+            history.push(isolated);
+        }
+        assert!(!history[2].exists());
+        assert!(history.iter().enumerate().all(|(i, file)| i == 2 || file.exists()));
+
+        fs::write(&path, "snapshot 0").unwrap();
+        let deduplicated = quarantine_file(&path, "invalid-json").unwrap().unwrap();
+        assert_eq!(deduplicated, history[0]);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 5);
+
+        assert!(quarantine_file(&path, "invalid-json").unwrap().is_none());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 5);
+
+        let legacy = dir.path().join(format!("config.json.invalid-json.{}", u128::MAX));
+        fs::rename(&history[0], &legacy).unwrap();
+        fs::write(&path, "snapshot 0").unwrap();
+        let deduplicated = quarantine_file(&path, "invalid-json").unwrap().unwrap();
+        assert!(!legacy.exists());
+        assert_eq!(fs::read_to_string(deduplicated).unwrap(), "snapshot 0");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 5);
     }
 
     #[test]

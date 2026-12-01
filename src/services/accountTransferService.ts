@@ -9,9 +9,13 @@ import * as cursorService from './cursorService';
 import * as codebuddyService from './codebuddyService';
 import * as codebuddyCnService from './codebuddyCnService';
 import * as qoderService from './qoderService';
+import * as qoderCnService from './qoderCnService';
 import * as zcodeService from './zcodeService';
+import * as t3codeService from './t3codeService';
 import * as traeService from './traeService';
 import * as workbuddyService from './workbuddyService';
+import * as workbuddyAiService from './workbuddyAiService';
+import * as minimaxCodeService from './minimaxCodeService';
 import * as zedService from './zedService';
 import type { ClaudeAccount } from '../types/claude';
 
@@ -93,6 +97,11 @@ const PLATFORM_ADAPTERS: Partial<Record<PlatformId, TransferAdapter>> = {
     exportAccounts: codebuddyCnService.exportCodebuddyCnAccounts,
     importFromJson: codebuddyCnService.importCodebuddyCnFromJson,
   },
+  qoder_cn: {
+    listAccounts: qoderCnService.listQoderAccounts,
+    exportAccounts: qoderCnService.exportQoderAccounts,
+    importFromJson: qoderCnService.importQoderFromJson,
+  },
   qoder: {
     listAccounts: qoderService.listQoderAccounts,
     exportAccounts: qoderService.exportQoderAccounts,
@@ -102,6 +111,11 @@ const PLATFORM_ADAPTERS: Partial<Record<PlatformId, TransferAdapter>> = {
     listAccounts: zcodeService.listZcodeAccounts,
     exportAccounts: zcodeService.exportZcodeAccounts,
     importFromJson: zcodeService.importZcodeFromJson,
+  },
+  t3code: {
+    listAccounts: t3codeService.listT3codeAccounts,
+    exportAccounts: t3codeService.exportT3codeAccounts,
+    importFromJson: t3codeService.importT3codeFromJson,
   },
   trae: {
     listAccounts: traeService.listTraeAccounts,
@@ -123,10 +137,16 @@ const PLATFORM_ADAPTERS: Partial<Record<PlatformId, TransferAdapter>> = {
     exportAccounts: traeService.exportTraeAccounts,
     importFromJson: traeService.importTraeFromJson,
   },
+  workbuddy_ai: workbuddyAiService,
   workbuddy: {
     listAccounts: workbuddyService.listWorkbuddyAccounts,
     exportAccounts: workbuddyService.exportWorkbuddyAccounts,
     importFromJson: workbuddyService.importWorkbuddyFromJson,
+  },
+  minimaxcode: {
+    listAccounts: minimaxCodeService.listMinimaxCodeAccounts,
+    exportAccounts: minimaxCodeService.exportMinimaxCodeAccounts,
+    importFromJson: minimaxCodeService.importMinimaxCodeFromJson,
   },
 };
 

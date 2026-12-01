@@ -19,9 +19,20 @@ mod usage;
 mod output_speed;
 
 #[path = "codex_app_injection_dialog_data.rs"]
-mod dialog_data;
+pub(super) mod dialog_data;
 #[path = "codex_app_injection_remote.rs"]
 mod remote_view;
+
+#[path = "codex_app_injection_ssh.rs"]
+mod ssh_reconnect;
+
+pub(crate) async fn refresh_ssh_connection(
+    server: &crate::models::ssh_server::SshServer,
+    account: &CodexAccount,
+    wait_for_desktop: bool,
+) -> Result<bool, String> {
+    ssh_reconnect::refresh(server, account, wait_for_desktop).await
+}
 
 pub(crate) fn remote_key_session_metrics(conn: &rusqlite::Connection, key: &str,
     query: &crate::modules::codex_remote_service::KeyQuery) -> Result<serde_json::Value, String> {
@@ -38,11 +49,26 @@ mod live;
 #[path = "codex_app_injection_binding.rs"]
 mod binding;
 
+#[path = "codex_app_injection_resume.rs"]
+mod resume;
+pub(crate) use resume::{
+    capture_desktop_resume_anchor, clear_desktop_resume_retry, retry_desktop_resume,
+    run_desktop_resume, schedule_desktop_resume, DesktopResumeAnchor,
+};
+
+#[path = "codex_app_injection_activity.rs"]
+mod activity;
+pub(crate) use activity::{
+    capture_before_desktop_stop, capture_default_desktop_thread, default_desktop_activity,
+    record_after_desktop_stop, reopen_desktop_thread_after_switch, DesktopActivity,
+};
+
 use crate::commands::codex::{
     codex_model_provider_deepseek_balance_url, query_deepseek_balance_snapshot,
     DeepSeekBalanceSnapshot,
 };
 use crate::models::codex::CodexAccount;
+use crate::models::t3code::{T3CodeQuotaRemaining, T3CodeQuotaWindowView};
 use crate::modules::{
     app_lifecycle, codex_account, codex_local_access, codex_quota, config, i18n, logger,
 };
@@ -284,6 +310,7 @@ pub fn should_enable_cdp(bind_account_id: Option<&str>) -> bool {
         || auth_diagnostics_enabled(bind_account_id)
         || should_enable_injection(bind_account_id)
         || crate::modules::codex_app_enhancements::enabled()
+        || crate::modules::ssh_server::has_auto_sync_targets()
 }
 
 fn observed_oauth_account_id(bind_account_id: Option<&str>) -> Option<String> {
@@ -721,6 +748,10 @@ fn read_profile_gateway_config(profile_dir: &Path) -> Option<ProfileGatewayConfi
     })
 }
 
+pub(super) fn profile_uses_api_key(profile_dir: &Path, key: &str) -> bool {
+    read_profile_gateway_config(profile_dir).is_some_and(|gateway| gateway.api_key == key)
+}
+
 fn should_enable_profile_injection(profile_dir: &Path, bind_account_id: Option<&str>) -> bool {
     if should_enable_injection(bind_account_id) {
         return true;
@@ -799,7 +830,7 @@ const VOICE_INSTALL_SCRIPT: &str = r#"(() => {
     if (!body || typeof body.sdp !== "string" || !body.sdp.trim() || !body.session || typeof body.session !== "object" || Array.isArray(body.session)) return forward();
     const target = request.url;
     const validTarget = typeof target === "string" && target.startsWith("/") && !target.startsWith("//") && !/[\\#\u0000-\u0020\u007f]/.test(target);
-    const allowed = new Set(["content-type", "openai-alpha", "thread-id", "session-id", "x-session-id", "x-codex-turn-metadata", "originator"]);
+    const allowed = new Set(["content-type", "openai-alpha", "thread-id", "session-id", "x-session-id", "voice-session-id", "x-codex-turn-metadata", "originator"]);
     const nextHeaders = {};
     headers.forEach((value, name) => { if (allowed.has(name.toLowerCase())) nextHeaders[name] = value; });
     nextHeaders.Authorization = "Bearer " + config.apiKey;
@@ -963,27 +994,30 @@ struct QuotaResponse {
     cooldown_account_count: Option<i64>,
     #[serde(default)]
     plans: Vec<QuotaPlanSummary>,
+    #[serde(default)]
+    provider_quotas: Vec<crate::modules::codex_provider_pool_quota::ProviderPoolQuota>,
 }
 
 impl QuotaResponse {
     fn empty_pool() -> Self {
         Self {
             remote: None,
-            weekly_remaining_percent: Some(0),
-            five_hour_remaining_percent: Some(0),
-            weekly_capacity_percent: Some(0),
-            five_hour_capacity_percent: Some(0),
+            weekly_remaining_percent: None,
+            five_hour_remaining_percent: None,
+            weekly_capacity_percent: None,
+            five_hour_capacity_percent: None,
             account_count: Some(0),
             available_account_count: Some(0),
             abnormal_account_count: Some(0),
             cooldown_account_count: Some(0),
             plans: Vec::new(),
+            provider_quotas: Vec::new(),
         }
     }
 
     fn normalize_empty_pool(self) -> Self {
         if self.account_count == Some(0) {
-            Self::empty_pool()
+            Self { provider_quotas: self.provider_quotas, ..Self::empty_pool() }
         } else {
             self
         }
@@ -1000,10 +1034,14 @@ async fn fetch_quota(
         let remote = crate::modules::codex_remote_service::discover(&gateway.base_url, &gateway.api_key, true).await.ok()??;
         return Some(QuotaResponse { remote: serde_json::to_value(remote).ok(), ..Default::default() });
     }
-    let url = local_quota_url(&gateway.base_url)?;
+    fetch_local_quota(client, &gateway.base_url, &gateway.api_key).await
+}
+
+async fn fetch_local_quota(client: &Client, base_url: &str, api_key: &str) -> Option<QuotaResponse> {
+    let url = local_quota_url(base_url)?;
     let response = client
         .get(url)
-        .bearer_auth(&gateway.api_key)
+        .bearer_auth(api_key)
         .timeout(CDP_CONNECT_TIMEOUT)
         .send()
         .await
@@ -1016,6 +1054,135 @@ async fn fetch_quota(
         .await
         .ok()
         .map(QuotaResponse::normalize_empty_pool)
+}
+
+pub(crate) async fn read_t3code_api_service_quota() -> Option<Vec<T3CodeQuotaWindowView>> {
+    let Some((base_url, api_key)) = codex_local_access::running_api_service_connection().await else {
+        return Some(Vec::new());
+    };
+    let client = Client::builder().no_proxy().build().ok()?;
+    let quota = fetch_local_quota(&client, &base_url, &api_key).await?;
+    Some(t3code_api_service_quota_windows(&quota))
+}
+
+fn t3code_api_service_quota_windows(quota: &QuotaResponse) -> Vec<T3CodeQuotaWindowView> {
+    [
+        ("5h", "5h", quota.five_hour_remaining_percent),
+        ("weekly", "7d", quota.weekly_remaining_percent),
+    ]
+    .into_iter()
+    .filter_map(|(id, label, remaining)| {
+        let remaining_percent = i32::try_from(remaining?).ok()?;
+        Some(T3CodeQuotaWindowView {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            remaining: T3CodeQuotaRemaining::Percent { remaining_percent },
+            reset_time: None,
+        })
+    })
+    .collect()
+}
+
+fn t3code_gateway_windows(quota: &QuotaResponse) -> Value {
+    json!([
+        {"id": "5h", "label": "5h", "remainingPercent": quota.five_hour_remaining_percent,
+            "capacityPercent": quota.five_hour_capacity_percent},
+        {"id": "weekly", "label": "7d", "remainingPercent": quota.weekly_remaining_percent,
+            "capacityPercent": quota.weekly_capacity_percent},
+    ])
+}
+
+pub(super) async fn t3code_gateway_usage(
+    client: &Client,
+    profile: PathBuf,
+    model: Option<&str>,
+    locale: &str,
+) -> Option<Value> {
+    let (mut gateway, binding, api_count) = tokio::task::spawn_blocking({
+        let profile = profile.clone();
+        move || {
+            let binding = output_speed::binding_snapshot(&profile).ok()?;
+            let gateway = read_profile_gateway_config(&profile)?;
+            let count = recent_account::read_only_data_dir()
+                .ok()
+                .and_then(|dir| pool::read_count(&dir, &gateway));
+            Some((gateway, binding, count))
+        }
+    }).await.ok()??;
+    // Report the live endpoint so the composer can detect when its client is still on the old port.
+    if let Some((base_url, api_key)) = codex_local_access::running_api_service_connection().await {
+        gateway.base_url = base_url;
+        gateway.api_key = api_key;
+    }
+    let origin = reqwest::Url::parse(&gateway.base_url).ok()?.origin().ascii_serialization();
+    let quota = fetch_quota(client, Some(&gateway), false).await;
+    let kind = injection_badge_kind_for_model(model);
+    let (balance_lines, grok_lines) = match (kind, quota.is_some()) {
+        (InjectionBadgeKind::DeepSeekBalance, true) => (fetch_api_service_balance_lines(client).await, None),
+        (InjectionBadgeKind::GrokQuota, true) => (None, api_service_grok_quota_lines(locale).await),
+        _ => (None, None),
+    };
+    let current_binding = tokio::task::spawn_blocking(move || output_speed::binding_snapshot(&profile))
+        .await.ok()?.ok()?;
+    if binding != current_binding {
+        return None;
+    }
+    let Some(quota) = quota else {
+        return Some(json!({
+            "origin": origin,
+            "binding": binding,
+            "badgeKind": kind.as_js_str(),
+            "serviceStopped": true,
+            "windows": [],
+            "plans": [],
+            "providerQuotas": [],
+            "balanceLines": [],
+            "grokLines": [],
+        }));
+    };
+    Some(json!({
+        "origin": origin,
+        "binding": binding,
+        "badgeKind": kind.as_js_str(),
+        "serviceStopped": false,
+        "quotaUpdatedAt": chrono::Utc::now().timestamp(),
+        "accountCount": quota.account_count,
+        "availableAccountCount": quota.available_account_count.or(quota.account_count),
+        "abnormalAccountCount": quota.abnormal_account_count.unwrap_or(0),
+        "cooldownAccountCount": quota.cooldown_account_count.unwrap_or(0),
+        "plans": quota.plans,
+        "gptApiKeyCount": api_count,
+        "balanceLines": balance_lines.unwrap_or_default(),
+        "grokLines": grok_lines.unwrap_or_default(),
+        "windows": t3code_gateway_windows(&quota),
+        "providerQuotas": quota.provider_quotas,
+    }))
+}
+
+pub(super) fn t3code_gateway_speed(
+    profile: &Path,
+    native_thread_id: &str,
+    model: Option<String>,
+) -> Option<Value> {
+    let selection = output_speed::OutputSpeedSelection {
+        model,
+        service_tier: None,
+    };
+    let speed = output_speed::read_output_speed_with_selection(profile, native_thread_id, &selection)
+        .result
+        .ok()??;
+    serde_json::to_value(speed).ok()
+}
+
+pub(super) async fn refresh_t3code_gateway_quota() -> bool {
+    if codex_local_access::running_api_service_connection().await.is_none() {
+        return false;
+    }
+    let Some(app) = crate::get_app_handle() else { return false };
+    matches!(
+        timeout(Duration::from_secs(120), run_quota_refresh_singleflight(app)).await,
+        Ok(Ok(_))
+    )
 }
 
 /// 查询绑定账号的 DeepSeek 余额；失败时保留上一次的有效快照，不清空已显示的额度。
@@ -1053,7 +1220,7 @@ async fn api_service_grok_quota_lines(locale: &str) -> Option<Vec<InjectionGrokQ
     let Some(collection) = state.collection else {
         return Some(Vec::new());
     };
-    let shared_label = i18n::translate(locale, "grok.quota.sharedPool", &[]);
+    let shared_label = i18n::translate(locale, "common.apiBudget.sharedPool", &[]);
     match tauri::async_runtime::spawn_blocking(move || {
         let mut grouped: std::collections::BTreeMap<String, (i64, i64)> =
             std::collections::BTreeMap::new();
@@ -1323,6 +1490,7 @@ fn deepseek_model_injection_script(
     handled_selected_model: Option<&str>,
 ) -> String {
     let payload = serde_json::to_string(payload).unwrap_or_else(|_| "{\"models\":[]}".to_string());
+    let reasoning_levels = serde_json::json!(crate::modules::codex_protocol::DEEPSEEK_REASONING_EFFORTS);
     let handled =
         serde_json::to_string(&handled_selected_model).unwrap_or_else(|_| "null".to_string());
     format!(
@@ -1358,7 +1526,8 @@ fn deepseek_model_injection_script(
       }}
       const displayName = {{}};
       for (const item of models) displayName[String(item.id)] = item.name || String(item.id);
-      const reasoningLevels = ["low", "high", "max"];
+      const reasoningLevels = payload.reasoningLevels || {reasoning_levels};
+      const defaultReasoningEffort = payload.defaultReasoningEffort || "high";
       const reasoningDescriptors = () => reasoningLevels.map((effort) => ({{
         effort,
         reasoningEffort: effort,
@@ -1370,9 +1539,9 @@ fn deepseek_model_injection_script(
         // The desktop app has used both camelCase and snake_case model metadata
         // across releases. Keep both shapes in sync so DeepSeek exposes its
         // actual low/high/max picker instead of inheriting Codex defaults.
-        item.defaultReasoningEffort = "high";
+        item.defaultReasoningEffort = defaultReasoningEffort;
         item.supportedReasoningEfforts = levels;
-        item.default_reasoning_level = "high";
+        item.default_reasoning_level = defaultReasoningEffort;
         item.supported_reasoning_levels = levels;
       }};
       const applyVisionMetadata = (item, official) => {{
@@ -1384,8 +1553,8 @@ fn deepseek_model_injection_script(
         // depending on release, and a missing value would hide image input.
         item.inputModalities = modalities;
         item.input_modalities = modalities;
-        item.supportsImageDetailOriginal = supportsImage;
-        item.supports_image_detail_original = supportsImage;
+        item.supportsImageDetailOriginal = false;
+        item.supports_image_detail_original = false;
       }};
       const listMethods = {{ "model/list": true, "list-models-for-host": true }};
       const writeMethods = {{
@@ -1762,7 +1931,7 @@ fn deepseek_balance_injection_script(
         let host = document.querySelector('[data-cockpit-deepseek-balance]');
         let details = document.querySelector('[data-cockpit-deepseek-balance-details]');
         const card = usageMetrics.visibleCard(root.card);
-        const footer = card?.querySelector('[class*="_ComposerLayoutFooter_"], [class*="_footer_"]') || card;
+        const footer = usageMetrics.composerFooter(card);
         const permissions = footer && [...footer.querySelectorAll('[data-composer-navigation-target="permissions"]')].find((node) => node.getClientRects().length > 0);
         if (root.card !== card) root.detailsOpen = false;
         root.card = card;

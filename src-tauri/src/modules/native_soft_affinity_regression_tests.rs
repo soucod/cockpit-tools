@@ -92,6 +92,7 @@ fn report(
     message: Option<&str>,
 ) -> native_contract::RequestReport {
     native_contract::RequestReport {
+        peer_ip: None,
         transient_rate_limit: false,
         official_access_fingerprint: None,
         official_authorization_revision: None,
@@ -108,6 +109,7 @@ fn report(
         success: status == 200,
         elapsed: Duration::ZERO,
         usage: None,
+        input_text_characters: None,
         error: error.map(str::to_owned),
         error_message: message.map(str::to_owned),
         credential_scope: false,
@@ -378,7 +380,7 @@ async fn report_uses_validated_body_identity_and_ignores_conflicting_raw_headers
 }
 
 #[tokio::test]
-async fn hard_preferred_owner_overrides_soft_parent_and_never_broadens_when_busy_or_cooled() {
+async fn hard_preferred_owner_ignores_soft_cooldown_and_never_broadens() {
     let _env = crate::modules::test_support::env_lock()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -391,6 +393,16 @@ async fn hard_preferred_owner_overrides_soft_parent_and_never_broadens_when_busy
     pinned.preferred_account_id = Some("a".into());
     assert_eq!(selected(&host, "caller-a", pinned.clone()).await, "a");
     cool(&host, "a");
+    assert_eq!(selected(&host, "caller-a", pinned.clone()).await, "a");
+    native_upsert_cooldown(
+        &mut host.cooldowns.lock().unwrap(),
+        "a",
+        "gpt-fixture",
+        429,
+        Some(Duration::from_secs(60)),
+        false,
+        Instant::now(),
+    );
     let error = native_contract::Host::route(&host, &caller("caller-a"), pinned.clone())
         .await
         .err()
@@ -481,4 +493,103 @@ async fn shared_go_failure_golden_keeps_classification_in_actual_http_report_wra
             );
         }
     }
+}
+
+#[tokio::test]
+async fn confirmed_quota_excludes_the_affinity_account_even_with_cooling_disabled() {
+    let _env = crate::modules::test_support::env_lock().lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = host();
+    let collection = host.collection_override.as_mut().unwrap();
+    collection.api_keys[0].priority_account_ids = vec!["a".into()];
+    collection.disable_cooling = true;
+    native_contract::Host::set_cooling_disabled(&host, true);
+
+    let caller = caller("caller-a");
+    let request = request("quota-session", "quota-thread", None);
+    let route = native_contract::Host::route(&host, &caller, request.clone()).await.unwrap();
+    assert_eq!(route.account_id, "a");
+    native_contract::Host::route_quota_exhausted(&host, &route, 429, Some(Duration::from_secs(60))).await;
+    drop(route);
+    native_contract::Host::set_cooling_disabled(&host, true);
+    assert_eq!(selected(&host, "caller-a", request.clone()).await, "b");
+    assert_eq!(selected(&host, "caller-b", request.clone()).await, "b");
+
+    // An account outside the key scope must remain unavailable to failover.
+    host.collection_override.as_mut().unwrap().api_keys[0].account_ids = vec!["a".into()];
+    let unavailable = native_contract::Host::route(&host, &caller, request).await.err().unwrap();
+    assert_eq!((unavailable.status, unavailable.code), (429, "usage_limit_reached"));
+    assert!(unavailable.retry_after.is_some());
+}
+
+#[tokio::test]
+async fn network_recovery_terminal_preserves_cooldowns_bindings_and_pool_eligibility() {
+    let _env = crate::modules::test_support::env_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let host = host();
+    let original_members = host.collection_override.as_ref().unwrap().account_ids.clone();
+    let request = request("network-session", "network-thread", None);
+    assert_eq!(selected(&host, "caller-a", request.clone()).await, "a");
+    let original_bindings = host.bindings.lock().await.clone();
+    assert!(host.cooldowns.lock().unwrap().is_empty());
+
+    // Exercise the real host callbacks used by record(), without its unrelated
+    // production statistics persistence. Accounts and credentials are fixtures.
+    for stale_credential_scope in [false, true] {
+        let mut failure = report(
+            &request,
+            "a",
+            504,
+            Some("network_recovery_exhausted"),
+            Some("Synthetic continuous transport recovery window exhausted"),
+        );
+        failure.credential_scope = stale_credential_scope;
+        failure.diagnostics.as_mut().unwrap().attempts = vec![
+            native_api::diagnostics::DiagnosticAttempt {
+                account_id: "a".into(),
+                model_id: "gpt-fixture".into(),
+                sequence: 1,
+                status: Some(502),
+                success: false,
+                error_category: Some("upstream_unavailable".into()),
+                transport_error: Some("network".into()),
+                failure_phase: Some("upstream".into()),
+                ..Default::default()
+            },
+        ];
+        assert!(!native_recorded_failure_cools_account(&failure));
+        assert!(!native_soft_failure_unbinds(&failure));
+        host.record_failure_cooldown(&failure);
+        host.record_soft_binding_result(&failure).await;
+        assert!(host.cooldowns.lock().unwrap().is_empty());
+        assert_eq!(*host.bindings.lock().await, original_bindings);
+        assert_eq!(host.collection_override.as_ref().unwrap().account_ids, original_members);
+    }
+
+    // Both members still pass the actual route selector, including the failed
+    // account's hard-owner route and its existing soft-affinity continuation.
+    for account in &original_members {
+        let mut pinned = request.clone();
+        pinned.session_id = None;
+        pinned.thread_id = None;
+        pinned.preferred_account_id = Some(account.clone());
+        assert_eq!(selected(&host, "caller-a", pinned).await, *account);
+    }
+    assert_eq!(selected(&host, "caller-a", request.clone()).await, "a");
+
+    // Keep the established quota policy as a positive control: this exemption
+    // does not make an actual 429 eligible or retain its failed soft binding.
+    let quota = report(
+        &request, "a", 429, Some("usage_limit_reached"), Some("Synthetic quota exhausted"),
+    );
+    assert!(native_recorded_failure_cools_account(&quota));
+    assert!(native_soft_failure_unbinds(&quota));
+    host.record_failure_cooldown(&quota);
+    host.record_soft_binding_result(&quota).await;
+    assert!(!host.cooldowns.lock().unwrap().is_empty());
+    assert!(binding(&host, "caller-a", "gpt-fixture", "network-session").await.is_none());
+    assert!(binding(&host, "caller-a", "gpt-fixture", "network-thread").await.is_none());
+    assert_eq!(selected(&host, "caller-a", request).await, "b");
+    assert_eq!(host.collection_override.as_ref().unwrap().account_ids, original_members);
 }

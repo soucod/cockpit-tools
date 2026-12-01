@@ -23,17 +23,23 @@ const DELETE_CASCADE_TRAJECTORY_PATH: &str =
     "/exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory";
 pub const INTERNAL_PREPARE_START_CONTEXT_PATH: &str = "/__ag_internal__/wakeup/prepareStartContext";
 pub const INTERNAL_HEALTH_CHECK_PATH: &str = "/__ag_internal__/wakeup/health";
+pub const INTERNAL_START_CONTEXT_ID_HEADER: &str = "x-ag-wakeup-context-id";
+
+const PREPARED_START_CONTEXT_TTL_SECS: i64 = 60;
 
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HTTP_REQUEST_BYTES: usize = 512 * 1024;
-// 对齐官方扩展 waitForLanguageServerStart 的 60s 等待窗口，降低冷启动慢时误判失败。
-const OFFICIAL_LS_START_TIMEOUT: Duration = Duration::from_secs(60);
+// 低于唤醒客户端 30s HTTP 请求超时窗口，保证极端卡死时网关能先返回明确超时原因。
+const OFFICIAL_LS_START_TIMEOUT: Duration = Duration::from_secs(25);
+const OFFICIAL_LS_STDERR_CALLBACK_GRACE: Duration = Duration::from_millis(150);
+const OFFICIAL_LS_STDERR_INIT_FALLBACK_DELAY: Duration = Duration::from_millis(2500);
 const OFFICIAL_LS_EXTENSION_BIND_TIMEOUT: Duration = Duration::from_secs(8);
 const LOCAL_GATEWAY_BIND_TIMEOUT: Duration = Duration::from_secs(8);
 const LOCAL_GATEWAY_TLS_SETUP_TIMEOUT: Duration = Duration::from_secs(8);
 const OFFICIAL_LS_CLOUD_CODE_DAILY: &str = "https://daily-cloudcode-pa.googleapis.com";
 const OFFICIAL_LS_CLOUD_CODE_PROD: &str = "https://cloudcode-pa.googleapis.com";
 const OFFICIAL_LS_DEFAULT_APP_DATA_DIR: &str = "antigravity-ide";
+const STANDALONE_LS_APP_DATA_DIR: &str = "cockpit-antigravity-wakeup";
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -48,53 +54,6 @@ fn local_gateway_start_lock() -> &'static TokioMutex<()> {
     LOCAL_GATEWAY_START_LOCK.get_or_init(|| TokioMutex::new(()))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OfficialLsVersionMode {
-    Gte1216,
-    Lt1216,
-}
-
-impl OfficialLsVersionMode {
-    fn from_str(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "gte_1_21_6" | ">=1.21.6" => Some(Self::Gte1216),
-            "lt_1_21_6" | "<1.21.6" => Some(Self::Lt1216),
-            _ => None,
-        }
-    }
-
-    fn requires_random_port(self) -> bool {
-        matches!(self, Self::Lt1216)
-    }
-}
-
-fn official_ls_version_mode_cell() -> &'static Mutex<OfficialLsVersionMode> {
-    static MODE: OnceLock<Mutex<OfficialLsVersionMode>> = OnceLock::new();
-    MODE.get_or_init(|| Mutex::new(OfficialLsVersionMode::Gte1216))
-}
-
-fn current_official_ls_version_mode() -> OfficialLsVersionMode {
-    official_ls_version_mode_cell()
-        .lock()
-        .map(|guard| *guard)
-        .unwrap_or(OfficialLsVersionMode::Gte1216)
-}
-
-fn official_ls_requires_random_port() -> bool {
-    current_official_ls_version_mode().requires_random_port()
-}
-
-pub fn set_official_ls_version_mode(mode: Option<&str>) -> Result<(), String> {
-    let next_mode = mode
-        .and_then(OfficialLsVersionMode::from_str)
-        .unwrap_or(OfficialLsVersionMode::Gte1216);
-    let mut guard = official_ls_version_mode_cell()
-        .lock()
-        .map_err(|_| "官方 LS 版本模式锁失败".to_string())?;
-    *guard = next_mode;
-    Ok(())
-}
-
 #[derive(Debug, Clone)]
 struct PreparedStartContext {
     account_id: String,
@@ -105,29 +64,69 @@ struct PreparedStartContext {
 #[serde(rename_all = "camelCase")]
 struct PrepareStartContextRequest {
     account_id: String,
+    #[serde(default)]
+    context_id: Option<String>,
 }
 
-fn pending_start_contexts() -> &'static Mutex<VecDeque<PreparedStartContext>> {
-    static PENDING: OnceLock<Mutex<VecDeque<PreparedStartContext>>> = OnceLock::new();
-    PENDING.get_or_init(|| Mutex::new(VecDeque::new()))
+#[derive(Debug, Default)]
+struct PendingStartContexts {
+    keyed: HashMap<String, PreparedStartContext>,
+    legacy_fifo: VecDeque<PreparedStartContext>,
 }
 
-fn pop_prepared_start_context() -> Result<Option<PreparedStartContext>, String> {
+impl PendingStartContexts {
+    fn prune_expired(&mut self, now: DateTime<Utc>) {
+        self.keyed.retain(|_, ctx| {
+            now.signed_duration_since(ctx.prepared_at).num_seconds()
+                <= PREPARED_START_CONTEXT_TTL_SECS
+        });
+        while let Some(front) = self.legacy_fifo.front() {
+            if now.signed_duration_since(front.prepared_at).num_seconds()
+                > PREPARED_START_CONTEXT_TTL_SECS
+            {
+                let _ = self.legacy_fifo.pop_front();
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn insert(&mut self, context_id: Option<&str>, ctx: PreparedStartContext) {
+        self.prune_expired(ctx.prepared_at);
+        if let Some(id) = context_id.map(str::trim).filter(|value| !value.is_empty()) {
+            self.keyed.insert(id.to_string(), ctx);
+        } else {
+            self.legacy_fifo.push_back(ctx);
+        }
+    }
+
+    fn take(
+        &mut self,
+        context_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Option<PreparedStartContext> {
+        self.prune_expired(now);
+        if let Some(id) = context_id.map(str::trim).filter(|value| !value.is_empty()) {
+            // Explicit context IDs must never fall back to another account's queued entry.
+            self.keyed.remove(id)
+        } else {
+            self.legacy_fifo.pop_front()
+        }
+    }
+}
+
+fn pending_start_contexts() -> &'static Mutex<PendingStartContexts> {
+    static PENDING: OnceLock<Mutex<PendingStartContexts>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(PendingStartContexts::default()))
+}
+
+fn pop_prepared_start_context(
+    context_id: Option<&str>,
+) -> Result<Option<PreparedStartContext>, String> {
     let mut guard = pending_start_contexts()
         .lock()
         .map_err(|_| "准备上下文锁失败".to_string())?;
-    while let Some(front) = guard.front() {
-        if Utc::now()
-            .signed_duration_since(front.prepared_at)
-            .num_seconds()
-            > 60
-        {
-            let _ = guard.pop_front();
-            continue;
-        }
-        break;
-    }
-    Ok(guard.pop_front())
+    Ok(guard.take(context_id, Utc::now()))
 }
 
 fn parse_json_object_body(body: &[u8], name: &str) -> Result<Value, (u16, String)> {
@@ -183,25 +182,20 @@ async fn start_official_ls_cascade_session(
     prepared: PreparedStartContext,
     start_body: &Value,
 ) -> Result<(Value, Arc<OfficialLsCascadeSession>), String> {
-    let (_account, token) = ensure_wakeup_account_token(&prepared.account_id).await?;
-    let mut ls = start_official_ls_process(&prepared.account_id, &token).await?;
+    let (egress_proxy_url, token) = ensure_wakeup_account_token(&prepared.account_id).await?;
+    let mut ls = start_official_ls_process(
+        &prepared.account_id,
+        &token,
+        egress_proxy_url.as_deref(),
+    )
+    .await?;
     let client = build_official_ls_local_client(30)?;
     let base_url = format!("https://127.0.0.1:{}", ls.started.https_port);
-    // 新版官方 LS（≥1.21.6）要求 StartCascadeRequest.source（枚举 CortexTrajectorySource）非空，
-    // 否则返回 "invalid_argument: CortexTrajectorySource is unspecified"。
-    // 唤醒等价于 IDE 前台交互式 cascade，故默认注入 INTERACTIVE_CASCADE；
-    // 若调用方已显式传入 source 则保留，不覆盖。
-    let mut start_body = start_body.clone();
-    if let Some(obj) = start_body.as_object_mut() {
-        obj.entry("source")
-            .or_insert_with(|| json!("CORTEX_TRAJECTORY_SOURCE_INTERACTIVE_CASCADE"));
-    }
-    let start_resp = match post_json_to_official_ls(
+    let start_resp = match post_start_cascade_to_official_ls(
         &client,
         &base_url,
         &ls.ls_csrf_token,
-        START_CASCADE_PATH,
-        &start_body,
+        start_body,
     )
     .await
     {
@@ -430,6 +424,13 @@ struct OfficialLsExtensionServerHandle {
     task: tokio::task::JoinHandle<()>,
 }
 
+impl Drop for OfficialLsExtensionServerHandle {
+    fn drop(&mut self) {
+        self.shutdown_notify.notify_waiters();
+        self.task.abort();
+    }
+}
+
 struct OfficialLsProcessHandle {
     child: Child,
     stdout_task: Option<tokio::task::JoinHandle<()>>,
@@ -437,6 +438,7 @@ struct OfficialLsProcessHandle {
     extension_server: OfficialLsExtensionServerHandle,
     started: OfficialLsStartedInfo,
     ls_csrf_token: String,
+    isolated_gemini_dir: Option<tempfile::TempDir>,
 }
 
 struct OfficialLsCascadeSession {
@@ -510,7 +512,10 @@ fn resolve_configured_antigravity_root(path_str: &str) -> Option<std::path::Path
 
 #[cfg(test)]
 mod configured_antigravity_root_tests {
-    use super::resolve_configured_antigravity_root;
+    use super::{
+        antigravity_extension_bin_dir, configure_official_ls_auth, resolve_configured_antigravity_root,
+        resolve_official_ls_runtime, standalone_ls_binary, Command,
+    };
     use std::path::{Path, PathBuf};
 
     struct RootTestDir(PathBuf);
@@ -565,6 +570,274 @@ mod configured_antigravity_root_tests {
             Some(std::fs::canonicalize(install.path()).expect("canonicalize install root"))
         );
     }
+
+    #[test]
+    fn wakeup_distinguishes_missing_ide_from_missing_language_server() {
+        assert_eq!(
+            resolve_official_ls_runtime(None, || None).map(|runtime| runtime.binary),
+            Err("APP_PATH_NOT_FOUND:antigravity".into())
+        );
+
+        let install = RootTestDir::new("language-server");
+        let bin = antigravity_extension_bin_dir(install.path());
+        assert_eq!(
+            resolve_official_ls_runtime(Some(install.path()), || None).map(|runtime| runtime.binary),
+            Err(format!("WAKEUP_OFFICIAL_LS_UNAVAILABLE:{}", bin.display()))
+        );
+
+        let name = if cfg!(target_os = "windows") {
+            "language_server_windows_x64.exe"
+        } else {
+            "language_server"
+        };
+        let server = bin.join(name);
+        std::fs::create_dir_all(&bin).expect("create extension bin directory");
+        std::fs::write(&server, b"fixture").expect("write language server fixture");
+        assert_eq!(
+            resolve_official_ls_runtime(Some(install.path()), || panic!("IDE already has a server"))
+                .map(|runtime| runtime.binary),
+            Ok(server),
+        );
+    }
+
+    #[test]
+    fn wakeup_uses_standalone_server_when_ide_has_no_bundled_server() {
+        let ide = RootTestDir::new("ide-without-server");
+        let desktop = RootTestDir::new("standalone-server");
+        let binary = standalone_ls_binary(desktop.path());
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, b"fixture").unwrap();
+
+        for ide_root in [Some(ide.path()), None] {
+            let runtime = resolve_official_ls_runtime(ide_root, || Some(desktop.0.clone())).unwrap();
+            assert_eq!(runtime.binary, binary);
+            assert!(runtime.standalone);
+        }
+    }
+
+    #[test]
+    fn wakeup_only_passes_the_account_token_to_standalone_auth() {
+        for (standalone, expected_flag) in [(false, "--enable_lsp"), (true, "--standalone")] {
+            let mut command = Command::new("language_server");
+            let token = "fixture-access-token";
+            configure_official_ls_auth(&mut command, standalone, token);
+            assert_eq!(
+                command.as_std().get_args().collect::<Vec<_>>(),
+                [std::ffi::OsStr::new(expected_flag)]
+            );
+            let child_token = command
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == "JETSKI_OAUTH_TOKEN")
+                .and_then(|(_, value)| value);
+            assert_eq!(child_token, standalone.then(|| std::ffi::OsStr::new(token)));
+        }
+    }
+
+    #[test]
+    fn standalone_ls_identity_omits_hub_subclient_so_token_env_is_not_bypassed() {
+        let mut command = Command::new("language_server");
+        configure_official_ls_auth(&mut command, true, "account-b-token");
+        super::configure_standalone_ls_identity(&mut command, Some("2.35.2"));
+
+        let args: Vec<&str> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_str().expect("utf-8 arg"))
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "--standalone",
+                "--override_ide_name",
+                "antigravity",
+                "--override_ide_version",
+                "2.35.2",
+                "--override_user_agent_name",
+                "antigravity",
+            ]
+        );
+        assert!(
+            !args.iter().any(|arg| *arg == "--subclient_type" || *arg == "hub"),
+            "standalone LS must not enable Hub mode, which reads system credentials instead of JETSKI_OAUTH_TOKEN"
+        );
+    }
+
+    #[test]
+    fn prepared_start_contexts_keyed_lookup_never_cross_binds_after_abandoned_start() {
+        let now = chrono::Utc::now();
+        let mut contexts = super::PendingStartContexts::default();
+        contexts.insert(
+            Some("ctx-failed-a"),
+            super::PreparedStartContext {
+                account_id: "account-tos-a".to_string(),
+                prepared_at: now,
+            },
+        );
+        contexts.insert(
+            Some("ctx-good-b"),
+            super::PreparedStartContext {
+                account_id: "account-good-b".to_string(),
+                prepared_at: now,
+            },
+        );
+        contexts.insert(
+            None,
+            super::PreparedStartContext {
+                account_id: "account-legacy".to_string(),
+                prepared_at: now,
+            },
+        );
+
+        let popped_b = contexts
+            .take(Some("ctx-good-b"), now)
+            .expect("keyed context for B must resolve directly to B");
+        assert_eq!(popped_b.account_id, "account-good-b");
+
+        assert!(
+            contexts.take(Some("ctx-missing"), now).is_none(),
+            "missing keyed context must not fall back to another account's pending context"
+        );
+
+        let popped_legacy = contexts
+            .take(None, now)
+            .expect("legacy FIFO caller still pops its own entry");
+        assert_eq!(popped_legacy.account_id, "account-legacy");
+
+        let expired_time =
+            now + chrono::Duration::seconds(super::PREPARED_START_CONTEXT_TTL_SECS + 5);
+        assert!(
+            contexts.take(Some("ctx-failed-a"), expired_time).is_none(),
+            "expired keyed context must be pruned"
+        );
+    }
+
+    #[test]
+    fn official_ls_proxy_injects_account_egress_with_loopback_bypass_and_rejects_invalid() {
+        let mut command = Command::new("language_server");
+        super::configure_official_ls_proxy(
+            &mut command,
+            super::OFFICIAL_LS_CLOUD_CODE_DAILY,
+            Some(" socks5://127.0.0.1:19009 "),
+        )
+        .expect("valid egress proxy should succeed");
+
+        let envs: std::collections::HashMap<_, _> = command
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        for key in [
+            "http_proxy",
+            "https_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+        ] {
+            assert_eq!(
+                envs.get(key).map(String::as_str),
+                Some("socks5://127.0.0.1:19009"),
+                "missing proxy env {key}"
+            );
+        }
+        for key in ["no_proxy", "NO_PROXY"] {
+            let value = envs.get(key).expect("loopback no_proxy must be present");
+            assert!(value.contains("127.0.0.1") && value.contains("localhost"));
+        }
+
+        let mut invalid_cmd = Command::new("language_server");
+        assert!(
+            super::configure_official_ls_proxy(
+                &mut invalid_cmd,
+                super::OFFICIAL_LS_CLOUD_CODE_DAILY,
+                Some("://invalid-proxy"),
+            )
+            .is_err(),
+            "invalid account egress proxy must fail instead of falling back to direct"
+        );
+    }
+
+    #[test]
+    fn isolated_standalone_gemini_dirs_are_unique_and_cleaned_on_drop() {
+        assert!(
+            super::create_isolated_standalone_gemini_dir(false)
+                .unwrap()
+                .is_none()
+        );
+        let dir_a = super::create_isolated_standalone_gemini_dir(true)
+            .unwrap()
+            .expect("standalone session should allocate isolated gemini dir");
+        let dir_b = super::create_isolated_standalone_gemini_dir(true)
+            .unwrap()
+            .expect("second standalone session should allocate distinct isolated gemini dir");
+        let path_a = dir_a.path().to_path_buf();
+        let path_b = dir_b.path().to_path_buf();
+        assert_ne!(path_a, path_b);
+        assert!(path_a.is_dir() && path_b.is_dir());
+        drop(dir_a);
+        drop(dir_b);
+        assert!(!path_a.exists() && !path_b.exists());
+    }
+
+    #[tokio::test]
+    async fn wakeup_account_token_resolves_managed_proxy_and_respects_clear_tombstone() {
+        let _env = crate::modules::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let keys = ["COCKPIT_TOOLS_TEST_DATA_DIR", "COCKPIT_TOOLS_DATA_DIR"];
+        let previous = keys.map(std::env::var_os);
+        struct Restore([Option<std::ffi::OsString>; 2]);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (key, old) in ["COCKPIT_TOOLS_TEST_DATA_DIR", "COCKPIT_TOOLS_DATA_DIR"]
+                    .into_iter()
+                    .zip(&self.0)
+                {
+                    match old {
+                        Some(val) => std::env::set_var(key, val),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(previous);
+        for key in keys {
+            std::env::set_var(key, root.path());
+        }
+
+        let mut account = crate::modules::account::upsert_account(
+            "wakeup-proxy@fixture.invalid".to_string(),
+            Some("wakeup-proxy".to_string()),
+            crate::models::token::TokenData::new(
+                "fresh-access-token".to_string(),
+                "fresh-refresh-token".to_string(),
+                3600,
+                None,
+                None,
+                None,
+            ),
+        )
+        .unwrap();
+        account.egress_proxy_url = Some("http://127.0.0.1:18888".to_string());
+        crate::modules::account::save_account(&account).unwrap();
+
+        let (resolved_legacy, _) = super::ensure_wakeup_account_token(&account.id)
+            .await
+            .expect("legacy egress proxy should resolve when no managed route exists");
+        assert_eq!(resolved_legacy.as_deref(), Some("http://127.0.0.1:18888/"));
+
+        crate::modules::antigravity_proxy::clear(account.id.clone())
+            .await
+            .expect("clearing antigravity proxy should write tombstone");
+        // Simulate a stale account struct write keeping the legacy field on disk.
+        crate::modules::account::save_account(&account).unwrap();
+        let (resolved_cleared, _) = super::ensure_wakeup_account_token(&account.id)
+            .await
+            .expect("cleared tombstone should suppress legacy egress proxy");
+        assert_eq!(resolved_cleared, None);
+    }
 }
 
 fn antigravity_extension_dir(root: &std::path::Path) -> std::path::PathBuf {
@@ -610,7 +883,7 @@ fn default_antigravity_app_root() -> std::path::PathBuf {
     std::path::PathBuf::from("/usr/share/antigravity-ide")
 }
 
-fn find_official_ls_binary_under(root: &std::path::Path) -> Option<String> {
+fn find_official_ls_binary_under(root: &std::path::Path) -> Option<std::path::PathBuf> {
     let bin_dir = antigravity_extension_bin_dir(root);
 
     #[cfg(target_os = "windows")]
@@ -640,7 +913,7 @@ fn find_official_ls_binary_under(root: &std::path::Path) -> Option<String> {
     for name in preferred {
         let candidate = bin_dir.join(name);
         if candidate.is_file() {
-            return Some(candidate.to_string_lossy().to_string());
+            return Some(candidate);
         }
     }
 
@@ -667,37 +940,91 @@ fn find_official_ls_binary_under(root: &std::path::Path) -> Option<String> {
     }
 
     dynamic_candidates.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-    dynamic_candidates
+    dynamic_candidates.into_iter().next()
+}
+
+fn standalone_ls_binary(root: &std::path::Path) -> std::path::PathBuf {
+    let resources = if cfg!(target_os = "macos") {
+        root.join("Contents").join("Resources")
+    } else {
+        root.join("resources")
+    };
+    resources.join("bin").join(if cfg!(target_os = "windows") {
+        "language_server.exe"
+    } else {
+        "language_server"
+    })
+}
+
+fn standalone_ls_root(binary: &std::path::Path) -> Option<&std::path::Path> {
+    binary
+        .ancestors()
+        .nth(if cfg!(target_os = "macos") { 4 } else { 3 })
+        .filter(|root| standalone_ls_binary(root) == binary)
+}
+
+struct OfficialLsRuntime {
+    binary: std::path::PathBuf,
+    standalone: bool,
+}
+
+fn resolve_official_ls_runtime(
+    ide_root: Option<&std::path::Path>,
+    desktop_root: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> Result<OfficialLsRuntime, String> {
+    if let Some(binary) = ide_root.and_then(find_official_ls_binary_under) {
+        return Ok(OfficialLsRuntime {
+            binary,
+            standalone: false,
+        });
+    }
+
+    let desktop_binary = desktop_root().map(|root| standalone_ls_binary(&root));
+    if let Some(binary) = desktop_binary.as_ref().filter(|path| path.is_file()) {
+        return Ok(OfficialLsRuntime {
+            binary: binary.clone(),
+            standalone: true,
+        });
+    }
+
+    let paths = ide_root
+        .map(antigravity_extension_bin_dir)
         .into_iter()
-        .next()
-        .map(|path| path.to_string_lossy().to_string())
+        .chain(desktop_binary.and_then(|path| path.parent().map(std::path::Path::to_path_buf)))
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>();
+    if paths.is_empty() {
+        Err(app_path_missing_error("antigravity"))
+    } else {
+        Err(format!("WAKEUP_OFFICIAL_LS_UNAVAILABLE:{}", paths.join(" · ")))
+    }
 }
 
-fn resolve_official_ls_binary_from_config() -> Result<String, String> {
-    let user_config = crate::modules::config::get_user_config();
-    let antigravity_path = user_config.antigravity_app_path.trim();
-    let root = resolve_configured_antigravity_root(antigravity_path)
-        .or_else(|| {
-            let root = default_antigravity_app_root();
-            root.exists().then_some(root)
-        })
-        .ok_or_else(|| app_path_missing_error("antigravity"))?;
-    find_official_ls_binary_under(&root).ok_or_else(|| app_path_missing_error("antigravity"))
-}
-
-fn official_ls_binary_path() -> Result<String, String> {
+fn official_ls_runtime() -> Result<OfficialLsRuntime, String> {
     if let Ok(v) = std::env::var("AG_WAKEUP_OFFICIAL_LS_BINARY_PATH") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
+            let binary = std::path::PathBuf::from(trimmed);
+            let standalone = standalone_ls_root(&binary).is_some();
+            return Ok(OfficialLsRuntime { binary, standalone });
         }
     }
 
-    resolve_official_ls_binary_from_config()
+    let config = crate::modules::config::get_user_config();
+    let ide_root = resolve_configured_antigravity_root(&config.antigravity_app_path).or_else(|| {
+        let root = default_antigravity_app_root();
+        root.is_dir().then_some(root)
+    });
+    resolve_official_ls_runtime(ide_root.as_deref(), || {
+        resolve_configured_antigravity_root(&config.antigravity_legacy_app_path).or_else(|| {
+            let detected = crate::modules::process::detect_antigravity_legacy_exec_path()?;
+            resolve_configured_antigravity_root(detected.to_str()?)
+        })
+    })
 }
 
 pub fn ensure_official_ls_binary_ready() -> Result<String, String> {
-    official_ls_binary_path()
+    Ok(official_ls_runtime()?.binary.to_string_lossy().into_owned())
 }
 
 fn official_ls_cloud_code_endpoint(token: &crate::models::token::TokenData) -> &'static str {
@@ -708,14 +1035,19 @@ fn official_ls_cloud_code_endpoint(token: &crate::models::token::TokenData) -> &
     }
 }
 
-fn official_ls_app_data_dir_name() -> String {
+fn official_ls_app_data_dir_name(standalone: bool) -> String {
     if let Ok(v) = std::env::var("AG_WAKEUP_OFFICIAL_LS_APP_DATA_DIR") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
     }
-    OFFICIAL_LS_DEFAULT_APP_DATA_DIR.to_string()
+    let default = if standalone {
+        STANDALONE_LS_APP_DATA_DIR
+    } else {
+        OFFICIAL_LS_DEFAULT_APP_DATA_DIR
+    };
+    default.into()
 }
 
 pub(crate) fn official_antigravity_root_for_version() -> Option<std::path::PathBuf> {
@@ -872,8 +1204,8 @@ fn build_official_ls_metadata_bytes() -> Vec<u8> {
     // 1=ide_name, 7=ide_version, 12=extension_name, 17=extension_path, 4=locale, 24=device_fingerprint
     push_str(&mut out, 1, "Antigravity IDE");
     push_str(&mut out, 7, &official_antigravity_app_version());
-    push_str(&mut out, 12, "antigravity");
     push_str(&mut out, 17, &official_antigravity_extension_path());
+    push_str(&mut out, 12, "antigravity");
     push_str(
         &mut out,
         4,
@@ -1089,6 +1421,21 @@ fn build_official_ls_local_client(timeout_secs: u64) -> Result<reqwest::Client, 
         .map_err(|e| format!("创建官方 LS 本地客户端失败: {}", e))
 }
 
+async fn post_start_cascade_to_official_ls(
+    client: &reqwest::Client,
+    base_url: &str,
+    csrf_token: &str,
+    body: &Value,
+) -> Result<Value, String> {
+    let mut body = body.clone();
+    if let Some(fields) = body.as_object_mut() {
+        // The official LS requires a trajectory source. Preserve an explicit one.
+        fields.entry("source")
+            .or_insert_with(|| json!("CORTEX_TRAJECTORY_SOURCE_INTERACTIVE_CASCADE"));
+    }
+    post_json_to_official_ls(client, base_url, csrf_token, START_CASCADE_PATH, &body).await
+}
+
 async fn post_json_to_official_ls(
     client: &reqwest::Client,
     base_url: &str,
@@ -1126,6 +1473,42 @@ async fn post_json_to_official_ls(
     resp.json::<Value>()
         .await
         .map_err(|e| format!("官方 LS 响应解析失败: {} ({})", e, path))
+}
+
+#[cfg(test)]
+mod start_cascade_wire_tests {
+    use super::*;
+    use axum::{http::{HeaderMap, StatusCode}, routing::post, Json, Router};
+
+    #[tokio::test]
+    async fn wakeup_start_cascade_sends_the_required_source_and_preserves_explicit_values() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(START_CASCADE_PATH, post(
+            |headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["x-codeium-csrf-token"], "fixture");
+                let Some(source) = body["source"].as_str() else {
+                    return (StatusCode::BAD_REQUEST, Json(json!({
+                        "message":"CortexTrajectorySource is unspecified"
+                    })));
+                };
+                (StatusCode::OK, Json(json!({"cascadeId":"fixture-cascade","source":source})))
+            },
+        ));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
+        let rejection = post_json_to_official_ls(&client, &base, "fixture", START_CASCADE_PATH, &json!({})).await.unwrap_err();
+        assert!(rejection.contains("CortexTrajectorySource is unspecified"));
+        for (body, expected) in [
+            (json!({}), "CORTEX_TRAJECTORY_SOURCE_INTERACTIVE_CASCADE"),
+            (json!({"source":"fixture-source"}), "fixture-source"),
+        ] {
+            let response = post_start_cascade_to_official_ls(&client, &base, "fixture", &body).await.unwrap();
+            assert_eq!(response["cascadeId"], "fixture-cascade");
+            assert_eq!(response["source"], expected);
+        }
+        server.abort();
+    }
 }
 
 enum OfficialLsExtensionAction {
@@ -1424,7 +1807,75 @@ async fn start_official_ls_extension_server(
     })
 }
 
-fn spawn_ls_log_task<R>(reader: R, tag: &'static str) -> tokio::task::JoinHandle<()>
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct OfficialLsLogProgress {
+    https_port: Option<u16>,
+    http_port: Option<u16>,
+    lsp_port: Option<u16>,
+    server_initialized: bool,
+    standalone_state_refreshed: bool,
+}
+
+impl OfficialLsLogProgress {
+    fn observe_line(&mut self, line: &str) -> bool {
+        let mut changed = false;
+        if let Some((_, after)) = line
+            .split_once("listening on random port at ")
+            .or_else(|| line.split_once("listening on port "))
+        {
+            let trimmed = after.trim_start();
+            let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len > 0 {
+                if let Ok(port) = trimmed[..digits_len].parse::<u16>() {
+                    if port > 0 {
+                        let rest = &trimmed[digits_len..];
+                        if rest.contains("HTTPS") {
+                            if self.https_port != Some(port) {
+                                self.https_port = Some(port);
+                                changed = true;
+                            }
+                        } else if rest.contains("HTTP") {
+                            if self.http_port != Some(port) {
+                                self.http_port = Some(port);
+                                changed = true;
+                            }
+                        } else if rest.contains("LSP") && self.lsp_port != Some(port) {
+                            self.lsp_port = Some(port);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if line.contains("initialized server successfully") && !self.server_initialized {
+            self.server_initialized = true;
+            changed = true;
+        }
+        if (line.contains("State refresh took ")
+            || line.contains("Finished refreshing state")
+            || line.contains("Failed to refresh state"))
+            && !self.standalone_state_refreshed
+        {
+            self.standalone_state_refreshed = true;
+            changed = true;
+        }
+        changed
+    }
+
+    fn started_info(&self) -> Option<OfficialLsStartedInfo> {
+        Some(OfficialLsStartedInfo {
+            https_port: self.https_port?,
+            http_port: self.http_port.unwrap_or(0),
+            lsp_port: self.lsp_port.unwrap_or(0),
+        })
+    }
+}
+
+fn spawn_ls_log_task<R>(
+    reader: R,
+    tag: &'static str,
+    progress_tx: Option<tokio::sync::watch::Sender<OfficialLsLogProgress>>,
+) -> tokio::task::JoinHandle<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
@@ -1435,12 +1886,43 @@ where
             if trimmed.is_empty() {
                 continue;
             }
+            if let Some(ref tx) = progress_tx {
+                tx.send_if_modified(|progress| progress.observe_line(trimmed));
+            }
             crate::modules::logger::log_info(&format!(
                 "[WakeupGateway][OfficialLS][{}] {}",
                 tag, trimmed
             ));
         }
     })
+}
+
+async fn wait_for_official_ls_log_readiness(
+    mut progress_rx: tokio::sync::watch::Receiver<OfficialLsLogProgress>,
+) -> Result<OfficialLsStartedInfo, String> {
+    loop {
+        let snapshot = *progress_rx.borrow_and_update();
+        if let Some(info) = snapshot.started_info() {
+            if snapshot.standalone_state_refreshed {
+                tokio::time::sleep(OFFICIAL_LS_STDERR_CALLBACK_GRACE).await;
+                return Ok(info);
+            }
+            if snapshot.server_initialized {
+                match timeout(
+                    OFFICIAL_LS_STDERR_INIT_FALLBACK_DELAY,
+                    progress_rx.changed(),
+                )
+                .await
+                {
+                    Ok(Ok(())) => continue,
+                    _ => return Ok(progress_rx.borrow().started_info().unwrap_or(info)),
+                }
+            }
+        }
+        if progress_rx.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
 }
 
 impl OfficialLsProcessHandle {
@@ -1457,25 +1939,143 @@ impl OfficialLsProcessHandle {
 
         let _ = self.child.start_kill();
         let _ = timeout(Duration::from_secs(2), self.child.wait()).await;
+        // Release per-session isolated directory only after the child exits so
+        // Windows file handles do not block cleanup.
+        self.isolated_gemini_dir.take();
     }
+}
+
+fn configure_official_ls_auth(cmd: &mut Command, standalone: bool, access_token: &str) {
+    if standalone {
+        // The App's server selects its standalone auth provider only in this
+        // mode. Give it this wakeup account's access token in the child env.
+        cmd.arg("--standalone")
+            .env("JETSKI_OAUTH_TOKEN", access_token)
+            .stdin(Stdio::null());
+    } else {
+        cmd.arg("--enable_lsp").stdin(Stdio::piped());
+    }
+}
+
+fn configure_standalone_ls_identity(cmd: &mut Command, standalone_version: Option<&str>) {
+    let Some(version) = standalone_version
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return;
+    };
+    // Pass the installed desktop client's version and user agent WITHOUT
+    // `--subclient_type hub`: in Antigravity 2.35+, combining
+    // `--override_ide_name antigravity` with `--subclient_type hub` switches
+    // setUpClients to AntigravityHubAuthProvider + system credential storage,
+    // which ignores JETSKI_OAUTH_TOKEN and authenticates as the active desktop
+    // account instead of the target wakeup/verification account.
+    cmd.args([
+        "--override_ide_name",
+        "antigravity",
+        "--override_ide_version",
+        version,
+        "--override_user_agent_name",
+        "antigravity",
+    ]);
+}
+
+fn create_isolated_standalone_gemini_dir(
+    standalone: bool,
+) -> Result<Option<tempfile::TempDir>, String> {
+    if !standalone {
+        return Ok(None);
+    }
+    if std::env::var("AG_WAKEUP_OFFICIAL_LS_APP_DATA_DIR")
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return Ok(None);
+    }
+    tempfile::Builder::new()
+        .prefix("cockpit-ag-wakeup-")
+        .tempdir()
+        .map(Some)
+        .map_err(|error| format!("创建唤醒隔离目录失败: {}", error))
+}
+
+fn configure_official_ls_proxy(
+    cmd: &mut Command,
+    cloud_code_endpoint: &str,
+    egress_proxy_url: Option<&str>,
+) -> Result<(), String> {
+    if let Some(raw) = egress_proxy_url
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        reqwest::Proxy::all(raw).map_err(|error| format!("账号独立代理地址无效: {}", error))?;
+    }
+
+    let pairs = crate::modules::process::antigravity_launch_proxy_pairs(egress_proxy_url);
+    let has_https_proxy = pairs
+        .iter()
+        .any(|(key, value)| key.eq_ignore_ascii_case("https_proxy") && !value.trim().is_empty());
+    for (key, value) in pairs {
+        cmd.env(key, value);
+    }
+
+    #[cfg(target_os = "windows")]
+    if !has_https_proxy
+        && !std::env::var_os("HTTPS_PROXY").is_some_and(|value| !value.is_empty())
+    {
+        // The official language server uses Go's HTTP proxy environment.
+        let proxy = std::env::var_os("ALL_PROXY")
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                super::codex_local_access::windows_system_proxy_url_for_target_with_bypass(
+                    cloud_code_endpoint,
+                )
+                .map(Into::into)
+            });
+        if let Some(proxy) = proxy {
+            cmd.env("HTTPS_PROXY", proxy);
+            let no_proxy = crate::modules::codex_protocol::merge_local_no_proxy("");
+            if !no_proxy.is_empty() {
+                cmd.env("no_proxy", &no_proxy);
+                cmd.env("NO_PROXY", &no_proxy);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    let _ = (cloud_code_endpoint, has_https_proxy);
+
+    Ok(())
+}
+
+async fn terminate_ls_child(child: &mut Child) {
+    let _ = child.start_kill();
+    let _ = timeout(Duration::from_secs(2), child.wait()).await;
 }
 
 async fn start_official_ls_process(
     account_id: &str,
     token: &crate::models::token::TokenData,
+    egress_proxy_url: Option<&str>,
 ) -> Result<OfficialLsProcessHandle, String> {
-    let binary_path = official_ls_binary_path()?;
+    let (runtime, metadata, standalone_version) = tokio::task::spawn_blocking(|| {
+        let runtime = official_ls_runtime()?;
+        let metadata = (!runtime.standalone).then(build_official_ls_metadata_bytes);
+        let standalone_version = standalone_ls_root(&runtime.binary)
+            .and_then(crate::commands::system::antigravity_desktop_version_at);
+        Ok::<_, String>((runtime, metadata, standalone_version))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let isolated_gemini_dir = create_isolated_standalone_gemini_dir(runtime.standalone)?;
     let mut extension_server = start_official_ls_extension_server(token).await?;
     let ls_csrf = uuid::Uuid::new_v4().to_string();
     let cloud_code_endpoint = official_ls_cloud_code_endpoint(token);
-    // 对齐官方扩展：app_data_dir 使用固定 IDE 级目录（默认 antigravity-ide），而非按账号拆分。
-    let app_data_dir = official_ls_app_data_dir_name();
+    let app_data_dir = official_ls_app_data_dir_name(runtime.standalone);
 
-    let mut cmd = Command::new(&binary_path);
-    cmd.arg("--enable_lsp");
-    if official_ls_requires_random_port() {
-        cmd.arg("--random_port");
-    }
+    let mut cmd = Command::new(&runtime.binary);
+    configure_official_ls_auth(&mut cmd, runtime.standalone, &token.access_token);
+    configure_standalone_ls_identity(&mut cmd, standalone_version.as_deref());
     cmd.arg("--csrf_token")
         .arg(&ls_csrf)
         .arg("--extension_server_port")
@@ -1486,10 +2086,13 @@ async fn start_official_ls_process(
         .arg(cloud_code_endpoint)
         .arg("--app_data_dir")
         .arg(&app_data_dir)
-        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(ref gemini_dir) = isolated_gemini_dir {
+        cmd.arg("--gemini_dir").arg(gemini_dir.path());
+    }
+    configure_official_ls_proxy(&mut cmd, cloud_code_endpoint, egress_proxy_url)?;
     #[cfg(target_os = "windows")]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -1504,28 +2107,61 @@ async fn start_official_ls_process(
             "[WakeupGateway] 官方 LS 已启动进程，等待回调: account_id={}",
             account_id
         ));
-        let stdout_task = spawn_ls_log_task(stdout, "stdout");
+        let (progress_tx, progress_rx) =
+            tokio::sync::watch::channel(OfficialLsLogProgress::default());
+        let stdout_task = spawn_ls_log_task(stdout, "stdout", Some(progress_tx.clone()));
         let stderr_task = child
             .stderr
             .take()
-            .map(|stderr| spawn_ls_log_task(stderr, "stderr"));
+            .map(|stderr| spawn_ls_log_task(stderr, "stderr", Some(progress_tx)));
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let metadata = build_official_ls_metadata_bytes();
-            stdin
-                .write_all(&metadata)
-                .await
-                .map_err(|e| format!("写入官方 LS 初始 Metadata 失败: {}", e))?;
+        if let (Some(metadata), Some(mut stdin)) = (metadata, child.stdin.take()) {
+            if let Err(e) = stdin.write_all(&metadata).await {
+                stdout_task.abort();
+                if let Some(task) = stderr_task {
+                    task.abort();
+                }
+                terminate_ls_child(&mut child).await;
+                drop(isolated_gemini_dir);
+                return Err(format!("写入官方 LS 初始 Metadata 失败: {}", e));
+            }
             let _ = stdin.shutdown().await;
         }
 
-        let started = timeout(
-            OFFICIAL_LS_START_TIMEOUT,
-            &mut extension_server.started_receiver,
-        )
-        .await
-        .map_err(|_| "等待官方 LS LanguageServerStarted 超时".to_string())?
-        .map_err(|_| "官方 LS LanguageServerStarted 通知通道已关闭".to_string())?;
+        let started_result = tokio::select! {
+            result = &mut extension_server.started_receiver => {
+                result.map_err(|_| "官方 LS LanguageServerStarted 通知通道已关闭".to_string())
+            }
+            Ok(info) = wait_for_official_ls_log_readiness(progress_rx) => {
+                crate::modules::logger::log_info(&format!(
+                    "[WakeupGateway] 官方 LS 通过日志输出确认就绪（无 LanguageServerStarted 回调）: https_port={}",
+                    info.https_port
+                ));
+                Ok(info)
+            }
+            status = child.wait() => {
+                Err(match status {
+                    Ok(status) => format!("官方 LS 在就绪前退出: {}", status),
+                    Err(error) => format!("等待官方 LS 进程失败: {}", error),
+                })
+            }
+            _ = tokio::time::sleep(OFFICIAL_LS_START_TIMEOUT) => {
+                Err("等待官方 LS LanguageServerStarted 超时".to_string())
+            }
+        };
+
+        let started = match started_result {
+            Ok(info) => info,
+            Err(error) => {
+                stdout_task.abort();
+                if let Some(task) = stderr_task {
+                    task.abort();
+                }
+                terminate_ls_child(&mut child).await;
+                drop(isolated_gemini_dir);
+                return Err(error);
+            }
+        };
 
         crate::modules::logger::log_info(&format!(
             "[WakeupGateway] 官方 LS 启动完成: https_port={}, http_port={}, lsp_port={}",
@@ -1539,9 +2175,11 @@ async fn start_official_ls_process(
             extension_server,
             started,
             ls_csrf_token: ls_csrf,
+            isolated_gemini_dir,
         })
     } else {
-        let _ = child.start_kill();
+        terminate_ls_child(&mut child).await;
+        drop(isolated_gemini_dir);
         Err("官方 LS stdout 不可用".to_string())
     }
 }
@@ -1550,13 +2188,18 @@ async fn ensure_wakeup_account_token(
     account_id: &str,
 ) -> Result<
     (
-        crate::models::account::Account,
+        Option<String>,
         crate::models::token::TokenData,
     ),
     String,
 > {
     let mut account = crate::modules::account::load_account(account_id)?;
-    let token = crate::modules::oauth::ensure_fresh_token(&account.token).await?;
+    let egress_proxy_url = crate::modules::antigravity_proxy::launch_url(&account.id).await?;
+    let token = crate::modules::oauth::ensure_fresh_token_with_proxy(
+        &account.token,
+        egress_proxy_url.as_deref(),
+    )
+    .await?;
     if token.access_token != account.token.access_token
         || token.refresh_token != account.token.refresh_token
         || token.expiry_timestamp != account.token.expiry_timestamp
@@ -1566,7 +2209,7 @@ async fn ensure_wakeup_account_token(
         account.token = token.clone();
         let _ = crate::modules::account::save_account(&account);
     }
-    Ok((account, token))
+    Ok((egress_proxy_url, token))
 }
 
 async fn handle_prepare_start_context(body: &[u8]) -> Result<Value, (u16, String)> {
@@ -1577,6 +2220,12 @@ async fn handle_prepare_start_context(body: &[u8]) -> Result<Value, (u16, String
     if account_id.is_empty() {
         return Err((400, "缺少 accountId".to_string()));
     }
+    let context_id = req
+        .context_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
 
     let ctx = PreparedStartContext {
         account_id: account_id.to_string(),
@@ -1586,18 +2235,29 @@ async fn handle_prepare_start_context(body: &[u8]) -> Result<Value, (u16, String
     let mut guard = pending_start_contexts()
         .lock()
         .map_err(|_| (500, "准备上下文锁失败".to_string()))?;
-    guard.push_back(ctx);
+    guard.insert(context_id.as_deref(), ctx);
 
-    Ok(json!({}))
+    Ok(match context_id {
+        Some(id) => json!({ "contextId": id }),
+        None => json!({}),
+    })
 }
 
 async fn handle_health_check() -> Result<Value, (u16, String)> {
     Ok(json!({ "ok": true }))
 }
 
-async fn handle_start_cascade(body: &[u8]) -> Result<Value, (u16, String)> {
+async fn handle_start_cascade(
+    body: &[u8],
+    headers: &HashMap<String, String>,
+) -> Result<Value, (u16, String)> {
     let payload = parse_json_object_body(body, "StartCascade")?;
-    let prepared = pop_prepared_start_context()
+    let context_id = headers
+        .get(INTERNAL_START_CONTEXT_ID_HEADER)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let prepared = pop_prepared_start_context(context_id)
         .map_err(|e| (500, e))?
         .ok_or_else(|| {
             (
@@ -1700,7 +2360,7 @@ async fn route_request(parsed: ParsedRequest) -> Vec<u8> {
     let result = match path.as_str() {
         INTERNAL_HEALTH_CHECK_PATH => handle_health_check().await,
         INTERNAL_PREPARE_START_CONTEXT_PATH => handle_prepare_start_context(&parsed.body).await,
-        START_CASCADE_PATH => handle_start_cascade(&parsed.body).await,
+        START_CASCADE_PATH => handle_start_cascade(&parsed.body, &parsed.headers).await,
         SEND_USER_CASCADE_MESSAGE_PATH => handle_send_user_cascade_message(&parsed.body).await,
         GET_CASCADE_TRAJECTORY_PATH => handle_get_cascade_trajectory(&parsed.body).await,
         DELETE_CASCADE_TRAJECTORY_PATH => handle_delete_cascade_trajectory(&parsed.body).await,
@@ -1749,13 +2409,46 @@ fn build_tls_acceptor() -> Result<TlsAcceptor, String> {
     let certs = vec![CertificateDer::from(cert_der)];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
 
-    let mut server_config = rustls::ServerConfig::builder()
+    // The host links both Rustls providers. Select one for this listener
+    // so its first start does not depend on another client initializing TLS.
+    let mut server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("创建 TLS 配置失败: {}", e))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| format!("创建 TLS 配置失败: {}", e))?;
     server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
     Ok(TlsAcceptor::from(Arc::new(server_config)))
+}
+
+#[test]
+fn cold_wakeup_gateway_builds_tls_acceptor() {
+    build_tls_acceptor().expect("wakeup gateway TLS must initialize on first use");
+}
+
+#[tokio::test]
+async fn official_ls_stderr_readiness_resolves_when_hub_bootstrap_omits_started_callback() {
+    let (tx, rx) = tokio::sync::watch::channel(OfficialLsLogProgress::default());
+    for line in [
+        "I1115 03:49:10.371202 8892056 main.go:1164] Starting language server process with pid 21671",
+        "I1115 03:49:10.371261 8892056 server.go:292] Language server will attempt to listen on host 127.0.0.1",
+        "I1115 03:49:10.377050 8892056 server.go:309] Language server listening on random port at 51447 for HTTPS (gRPC)",
+        "I1115 03:49:10.422750 8892056 server.go:258] initialized server successfully in 45.141917ms",
+        "I1115 03:49:11.613061 8892074 auth_manager.go:258] Auth succeeded, refreshing features and managers",
+        "I1115 03:49:11.797268 8892056 standalone_auth_provider.go:147] State refresh took 1.374448041s",
+    ] {
+        tx.send_if_modified(|progress| progress.observe_line(line));
+    }
+    let info = timeout(Duration::from_secs(1), wait_for_official_ls_log_readiness(rx))
+        .await
+        .expect("stderr readiness must resolve without hanging for 60s")
+        .unwrap();
+    assert_eq!(info.https_port, 51447);
+    assert_eq!(info.http_port, 0);
+    assert_eq!(info.lsp_port, 0);
 }
 
 async fn run_gateway_server(listener: TcpListener, tls_acceptor: TlsAcceptor) {

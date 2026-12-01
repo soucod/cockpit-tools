@@ -34,7 +34,7 @@ async fn default_http_accepts_large_plain_chunked_and_compressed_conversations()
         .route("/v1/responses/compact", post(handler))
         .layer(axum::extract::DefaultBodyLimit::disable());
     let (addr, upstream) = mock(app).await;
-    let (mut service, _, root) = native(addr, false, false, Options::default()).await;
+    let (mut service, host, root) = native(addr, false, false, Options::default()).await;
     let raw = serde_json::to_vec(&large_body()).unwrap();
     let gzip = {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -85,6 +85,9 @@ async fn default_http_accepts_large_plain_chunked_and_compressed_conversations()
     }
     assert_eq!(seen.lock().unwrap().as_slice(), &[LARGE_TEXT_BYTES; 5]);
     service.shutdown(Duration::from_secs(3)).await.unwrap();
+    let reports = host.reports.lock().unwrap();
+    assert_eq!(reports.len(), 5);
+    assert!(reports.iter().all(|report| report.input_text_characters == Some(LARGE_TEXT_BYTES as u64)));
     upstream.abort();
     let _ = std::fs::remove_dir_all(root);
 }
@@ -110,7 +113,7 @@ async fn default_websocket_accepts_large_conversation_frames() {
         }
     }));
     let (addr, upstream) = mock(app).await;
-    let (mut service, _, root) = native(addr, true, false, Options::default()).await;
+    let (mut service, host, root) = native(addr, true, false, Options::default()).await;
     let mut request = format!("ws://{}/v1/responses", service.addr)
         .into_client_request()
         .unwrap();
@@ -134,6 +137,7 @@ async fn default_websocket_accepts_large_conversation_frames() {
     assert_eq!(*seen.lock().unwrap(), Some(LARGE_TEXT_BYTES));
     socket.close(None).await.unwrap();
     service.shutdown(Duration::from_secs(3)).await.unwrap();
+    assert_eq!(host.reports.lock().unwrap()[0].input_text_characters, Some(LARGE_TEXT_BYTES as u64));
     upstream.abort();
     let _ = std::fs::remove_dir_all(root);
 }
@@ -172,7 +176,8 @@ async fn unfinished_http_upload_still_times_out_without_reaching_account_selecti
         false,
         false,
         Options {
-            request_timeout: Duration::from_millis(100),
+            request_timeout: Duration::from_secs(5),
+            request_body_timeout: Some(Duration::from_millis(100)),
             ..Default::default()
         },
     )
@@ -187,6 +192,36 @@ async fn unfinished_http_upload_still_times_out_without_reaching_account_selecti
     assert!(response.starts_with("HTTP/1.1 408"), "{response}");
     assert!(response.contains("request_body_timeout"), "{response}");
     assert!(host.selections.lock().unwrap().is_empty());
+    service.shutdown(Duration::from_secs(3)).await.unwrap();
+    upstream.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn codex_oauth_legacy_compact_uses_inline_trigger_and_returns_reusable_capsule() {
+    let app = Router::new().route("/v1/responses", post(|axum::Json(body): axum::Json<Value>| async move {
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(body["stream"], true);
+        assert_eq!(input.last().unwrap()["type"], "compaction_trigger");
+        assert_eq!(input.iter().filter(|item| item["type"] == "compaction_trigger").count(), 1);
+        let response = json!({"type":"response.completed","response":{
+            "id":"resp-compact","object":"response","status":"completed",
+            "output":[{"id":"cmp-1","type":"compaction","encrypted_content":"opaque-context"}],
+            "usage":{"input_tokens":20,"output_tokens":5,"total_tokens":25}
+        }});
+        ([(axum::http::header::CONTENT_TYPE,"text/event-stream")], format!("data: {response}\n\n"))
+    }));
+    let (addr, upstream) = mock(app).await;
+    let (mut service, _, root) = native(addr, true, false, Options::default()).await;
+    let response = client().post(format!("http://{}/v1/responses/compact", service.addr))
+        .bearer_auth("local-test-key")
+        .json(&json!({"model":"test-model","input":"retain the project goal"}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.json::<Value>().await.unwrap();
+    assert_eq!(body["object"], "response.compaction");
+    assert_eq!(body["output"][0]["encrypted_content"], "opaque-context");
+    assert_eq!(body["usage"]["total_tokens"], 25);
     service.shutdown(Duration::from_secs(3)).await.unwrap();
     upstream.abort();
     let _ = std::fs::remove_dir_all(root);

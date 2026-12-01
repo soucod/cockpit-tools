@@ -145,7 +145,7 @@ fn decode_codex_config_bytes(bytes: &[u8]) -> Result<(String, bool), String> {
     }
 }
 
-fn read_codex_config_file_text(path: &Path) -> Result<Option<(String, bool)>, String> {
+pub(crate) fn read_codex_config_file_text(path: &Path) -> Result<Option<(String, bool)>, String> {
     match fs::read(path) {
         Ok(bytes) => decode_codex_config_bytes(&bytes).map(Some),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -158,8 +158,7 @@ fn read_codex_config_file_text(path: &Path) -> Result<Option<(String, bool)>, St
 }
 
 fn write_repaired_codex_config(path: &Path, doc: &Document) -> Result<(), String> {
-    let normalized = normalize_config_toml_spacing(&doc.to_string());
-    write_codex_config_toml_atomic(path, &normalized)
+    write_codex_config_toml_atomic(path, &doc.to_string())
 }
 
 fn recover_invalid_codex_config(
@@ -236,91 +235,64 @@ fn strip_utf8_bom(content: &str) -> (&str, bool) {
     }
 }
 
-fn is_table_header_line(trimmed_line: &str) -> bool {
-    trimmed_line.starts_with('[')
-}
-
-fn is_projects_table_header(trimmed_line: &str) -> bool {
-    trimmed_line.starts_with(CODEX_PROJECTS_TABLE_PREFIX)
-}
-
-fn header_parses_as_toml_table(trimmed_line: &str) -> bool {
-    format!("{}\n__cockpit_probe = true\n", trimmed_line)
-        .parse::<Document>()
-        .is_ok()
-}
-
-/// 只有「残缺头部」和「无法作为 TOML 表解析」才算不安全。
-/// `[projects.'E:\中文项目\店铺管理']` 这类含非 ASCII 的合法路径（Codex 自己的写法，单引号字面量）
-/// 以及带 `\uXXXX` 转义的合法写法都必须保留，不能仅因为不是 ASCII 就整段删除。
-fn is_unsafe_projects_header(trimmed_line: &str) -> bool {
-    is_projects_table_header(trimmed_line)
-        && (!trimmed_line.contains(']') || !header_parses_as_toml_table(trimmed_line))
-}
-
-fn remove_project_sections(content: &str, aggressive: bool) -> (String, bool) {
-    let mut output = String::with_capacity(content.len());
-    let mut skipping_project = false;
-    let mut changed = false;
-
-    for line in content.lines() {
-        let trimmed = line.trim_start();
-        let should_start_skip = if aggressive {
-            is_projects_table_header(trimmed)
-        } else {
-            is_unsafe_projects_header(trimmed)
-        };
-
-        if should_start_skip {
-            skipping_project = true;
-            changed = true;
-            continue;
+fn table_header_offsets(content: &str) -> Vec<usize> {
+    let mut offset = 0;
+    let mut headers = Vec::new();
+    for line in content.split_inclusive('\n') {
+        if line.trim_start().starts_with('[') {
+            headers.push(offset);
         }
-
-        if skipping_project && is_table_header_line(trimmed) {
-            skipping_project = false;
-        }
-
-        if !skipping_project {
-            output.push_str(line);
-            output.push('\n');
-        }
+        offset += line.len();
     }
+    headers
+}
 
-    if changed {
-        (normalize_config_toml_spacing(&output), true)
-    } else {
-        (content.to_string(), false)
+fn parse_and_repair_project_sections(
+    content: &str,
+) -> Result<(Document, Option<String>), toml_edit::TomlError> {
+    let mut original_error = match content.parse::<Document>() {
+        Ok(doc) => return Ok((doc, None)),
+        Err(error) => error,
+    };
+    let mut repaired = content.to_owned();
+    loop {
+        let Some(offset) = original_error.span().map(|span| span.start) else {
+            return Err(original_error);
+        };
+        let headers = table_header_offsets(&repaired);
+        // When a value is incomplete, the error can point inside the next
+        // header or at EOF. A parseable prefix identifies the start of the
+        // offending table and also rules out apparent headers inside values.
+        let Some((index, &start)) = headers.iter().enumerate().rev().find(|(_, start)| {
+            **start <= offset && repaired[..**start].parse::<Document>().is_ok()
+        }) else {
+            return Err(original_error);
+        };
+        let end = headers.get(index + 1).copied().unwrap_or(repaired.len());
+        if !repaired[start..end].trim_start().starts_with(CODEX_PROJECTS_TABLE_PREFIX) {
+            return Err(original_error);
+        }
+        repaired.replace_range(start..end, "");
+        match repaired.parse::<Document>() {
+            Ok(doc) => return Ok((doc, Some(repaired))),
+            Err(error) => original_error = error,
+        }
     }
 }
 
 pub fn normalize_codex_config_input(content: &str) -> (String, bool) {
-    let (without_bom, removed_bom) = strip_utf8_bom(content);
-    let (without_unsafe_projects, removed_projects) = remove_project_sections(without_bom, false);
-    (without_unsafe_projects, removed_bom || removed_projects)
+    let (content, removed_bom) = strip_utf8_bom(content);
+    match parse_and_repair_project_sections(content) {
+        Ok((_, Some(repaired))) => (repaired, true),
+        _ => (content.to_owned(), removed_bom),
+    }
 }
 
 pub fn parse_codex_config_doc(content: &str) -> Result<(Document, bool), String> {
-    let (normalized, changed) = normalize_codex_config_input(content);
-    if normalized.trim().is_empty() {
-        return Ok((Document::new(), changed));
-    }
-
-    match normalized.parse::<Document>() {
-        Ok(doc) => Ok((doc, changed)),
-        Err(original_error) => {
-            let (without_projects, removed_projects) = remove_project_sections(&normalized, true);
-            if removed_projects {
-                if without_projects.trim().is_empty() {
-                    return Ok((Document::new(), true));
-                }
-                if let Ok(doc) = without_projects.parse::<Document>() {
-                    return Ok((doc, true));
-                }
-            }
-            Err(original_error.to_string())
-        }
-    }
+    let (content, removed_bom) = strip_utf8_bom(content);
+    parse_and_repair_project_sections(content)
+        .map(|(doc, repaired)| (doc, removed_bom || repaired.is_some()))
+        .map_err(|error| error.to_string())
 }
 
 pub fn read_codex_config_doc_from_str(content: &str) -> Result<Document, String> {
@@ -329,7 +301,15 @@ pub fn read_codex_config_doc_from_str(content: &str) -> Result<Document, String>
 
 pub fn sanitize_codex_config_toml_file(path: &Path) -> Result<bool, String> {
     log_codex_config_audit(path, "before-sanitize");
-    let changed = sanitize_codex_config_toml_file_once(path)?;
+    let (doc, changed) = repair_codex_config_toml_file(path)?;
+    let mut catalog_restored = false;
+    if let (Some(base_dir), Some(reference)) = (
+        path.parent(),
+        doc.get(CODEX_MODEL_CATALOG_JSON_KEY).and_then(|item| item.as_str()),
+    ) {
+        catalog_restored =
+            crate::modules::codex_account::restore_missing_managed_catalog_backup(base_dir, reference)?;
+    }
     let backup_path = path.with_file_name(format!(
         "{}.bak",
         path.file_name()
@@ -337,7 +317,7 @@ pub fn sanitize_codex_config_toml_file(path: &Path) -> Result<bool, String> {
             .unwrap_or("config.toml")
     ));
     let backup_changed = sanitize_codex_config_toml_file_once(&backup_path)?;
-    let changed_any = changed || backup_changed;
+    let changed_any = changed || backup_changed || catalog_restored;
     log_codex_config_audit(path, "after-sanitize");
     Ok(changed_any)
 }
@@ -431,8 +411,8 @@ fn sanitize_codex_config_toml_file_once(path: &Path) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        codex_config_doc_to_string, load_codex_config_doc, normalize_config_toml_spacing,
-        parse_codex_config_doc, sanitize_codex_config_toml_file,
+        codex_config_doc_to_string, load_codex_config_doc, normalize_codex_config_input,
+        normalize_config_toml_spacing, parse_codex_config_doc, sanitize_codex_config_toml_file,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -449,6 +429,34 @@ mod tests {
             std::process::id(),
             unique
         ))
+    }
+
+    #[test]
+    fn startup_restores_only_a_missing_managed_catalog_with_a_valid_backup() {
+        let profile = tempfile::tempdir().unwrap();
+        let config_path = profile.path().join("config.toml");
+        let legacy_catalog = profile.path().join("cockpit-local-access-model-catalog.json");
+        let custom_catalog = profile.path().join("user-models.json");
+        let config = "model_provider = 'codex_local_access'\nmodel_catalog_json = 'cockpit-local-access-model-catalog.json'\n";
+        let catalog = r#"{"models":[{"slug":"provider-model"}]}"#;
+        fs::write(&config_path, config).unwrap();
+        fs::write(legacy_catalog.with_extension("json.bak"), r#"{"models":null}"#).unwrap();
+        assert!(!sanitize_codex_config_toml_file(&config_path).unwrap());
+        assert!(!legacy_catalog.exists());
+
+        fs::write(legacy_catalog.with_extension("json.bak"), catalog).unwrap();
+        assert!(sanitize_codex_config_toml_file(&config_path).unwrap());
+        assert_eq!(fs::read_to_string(&legacy_catalog).unwrap(), catalog);
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), config);
+
+        fs::write(&legacy_catalog, r#"{"models":[]}"#).unwrap();
+        assert!(!sanitize_codex_config_toml_file(&config_path).unwrap());
+        assert_eq!(fs::read_to_string(&legacy_catalog).unwrap(), r#"{"models":[]}"#);
+
+        fs::write(custom_catalog.with_extension("json.bak"), catalog).unwrap();
+        fs::write(&config_path, "model_catalog_json = 'user-models.json'\n").unwrap();
+        assert!(!sanitize_codex_config_toml_file(&config_path).unwrap());
+        assert!(!custom_catalog.exists());
     }
 
     #[test]
@@ -566,15 +574,83 @@ features = true
     }
 
     #[test]
-    fn parse_falls_back_by_removing_all_projects_when_project_body_is_invalid() {
-        let input = "model = \"gpt-5\"\n\n[projects.\"C:\\\\Users\\\\demo\\\\repo\"]\ntrust_level = \"trusted\n\n[mcp_servers.demo]\ncommand = \"node\"\n";
-        let (doc, changed) = parse_codex_config_doc(input).expect("parse config");
-        let output = doc.to_string();
+    fn parse_removes_only_invalid_project_sections() {
+        let input = r#"model = "gpt-5"
 
+[projects."/good-before"]
+trust_level = "trusted"
+
+[projects."/bad-body"]
+trust_level = "trusted
+
+[projects."C:\invalid-header"]
+trust_level = "trusted"
+
+[projects."/good-after"]
+trust_level = "untrusted"
+
+[mcp_servers.demo]
+command = "node"
+"#;
+        let (doc, changed) = parse_codex_config_doc(input).expect("parse config");
         assert!(changed);
-        assert!(output.contains("model = \"gpt-5\""));
-        assert!(output.contains("[mcp_servers.demo]"));
-        assert!(!output.contains("[projects."));
+        let projects = doc["projects"].as_table().unwrap();
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects["/good-before"]["trust_level"].as_str(), Some("trusted"));
+        assert_eq!(projects["/good-after"]["trust_level"].as_str(), Some("untrusted"));
+        assert_eq!(doc["mcp_servers"]["demo"]["command"].as_str(), Some("node"));
+    }
+
+    #[test]
+    fn parse_keeps_projects_after_unclosed_values_and_duplicate_headers() {
+        let input = r#"[projects."/good"]
+trust_level = "trusted"
+[projects."/good"]
+trust_level = "untrusted"
+[projects."/bad"]
+value = [1,
+[projects."/last"]
+trust_level = "untrusted"
+"#;
+        let (doc, changed) = parse_codex_config_doc(input).unwrap();
+        assert!(changed);
+        let projects = doc["projects"].as_table().unwrap();
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects["/good"]["trust_level"].as_str(), Some("trusted"));
+        assert_eq!(projects["/last"]["trust_level"].as_str(), Some("untrusted"));
+    }
+
+    #[test]
+    fn repair_on_disk_preserves_multiline_values_in_valid_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let good = r#"[projects."/good"]
+note = """
+first
+
+
+last
+"""
+"#;
+        let bad = r#"[projects."/bad"]
+trust_level = "unclosed
+"#;
+        fs::write(&path, format!("{bad}{good}")).unwrap();
+
+        let doc = load_codex_config_doc(&path).unwrap();
+        assert_eq!(doc["projects"]["/good"]["note"].as_str(), Some("first\n\n\nlast\n"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), good);
+    }
+
+    #[test]
+    fn parse_does_not_repair_errors_outside_projects() {
+        let input = r#"[projects."/good"]
+trust_level = "trusted"
+[mcp_servers.demo]
+command = "unterminated
+"#;
+        assert!(parse_codex_config_doc(input).is_err());
+        assert_eq!(normalize_codex_config_input(input), (input.to_owned(), false));
     }
 
     #[test]

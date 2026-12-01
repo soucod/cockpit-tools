@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+#[path = "antigravity_quota_summary.rs"]
+mod antigravity_quota_summary;
+pub use antigravity_quota_summary::{QuotaSummaryGroup, QuotaSummaryWindow};
+
 /// 模型配额信息
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelQuota {
@@ -8,6 +12,8 @@ pub struct ModelQuota {
     pub display_name: Option<String>,
     pub percentage: i32, // 剩余百分比 0-100
     pub reset_time: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_exhausted: Option<bool>,
 }
 
 /// AI 积分信息（来自 loadCodeAssist paidTier.availableCredits）
@@ -26,6 +32,12 @@ pub struct QuotaData {
     pub models: Vec<ModelQuota>,
     pub last_updated: i64,
     #[serde(default)]
+    pub quota_summary_stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_summary_updated_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_summary_groups: Option<Vec<QuotaSummaryGroup>>,
+    #[serde(default)]
     pub is_forbidden: bool,
     /// 订阅等级 (FREE/PRO/ULTRA)
     #[serde(default)]
@@ -36,6 +48,10 @@ pub struct QuotaData {
     /// 账号层级 ID（如 free-tier、g1-pro-tier）
     #[serde(default)]
     pub tier_id: Option<String>,
+    #[serde(default)]
+    pub is_gcp_tos: Option<bool>,
+    #[serde(default)]
+    pub project_id: Option<String>,
 }
 
 impl QuotaData {
@@ -43,10 +59,15 @@ impl QuotaData {
         Self {
             models: Vec::new(),
             last_updated: chrono::Utc::now().timestamp(),
+            quota_summary_stale: false,
+            quota_summary_updated_at: None,
+            quota_summary_groups: None,
             is_forbidden: false,
             subscription_tier: None,
             credits: Vec::new(),
             tier_id: None,
+            is_gcp_tos: None,
+            project_id: None,
         }
     }
 
@@ -62,6 +83,7 @@ impl QuotaData {
             display_name,
             percentage,
             reset_time,
+            summary_exhausted: None,
         });
     }
 }

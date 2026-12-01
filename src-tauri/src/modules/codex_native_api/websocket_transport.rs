@@ -8,7 +8,7 @@ use super::super::{
     mapping::{self, Prepared},
     server::AppState,
 };
-use super::{history::History, open_response, OpeningRetries};
+use super::{history::History, open_response, ConnectionIdentity, OpeningRetries};
 use futures_util::{stream, stream::BoxStream, StreamExt};
 use serde_json::{json, Value};
 use std::{collections::VecDeque, sync::Arc};
@@ -20,7 +20,7 @@ pub(super) struct Transport {
     pub stream: BoxStream<'static, Result<UpstreamMessage, ServiceError>>,
     pub http: bool,
     pub local: bool,
-    pub identity: Option<super::super::diagnostics::HeaderIdentity>,
+    pub(super) identity: Option<ConnectionIdentity>,
     pub(super) opening_retries: OpeningRetries,
 }
 
@@ -96,7 +96,6 @@ pub(super) async fn open_with_retries(
                 let (sink, source) = socket.split();
                 let source = stream::iter(initial.into_iter().map(Ok))
                     .chain(source)
-                    .flat_map(|result| stream::iter(match result { Ok(message) => super::super::event_documents::websocket(message).into_iter().map(Ok).collect(), Err(error) => vec![Err(error)] }))
                     .map(|item| {
                         item.map_err(|error| {
                             if matches!(error, tokio_tungstenite::tungstenite::Error::Capacity(_)) { return super::message_too_big_error("Decompressed upstream message exceeds its size limit"); }
@@ -118,15 +117,40 @@ pub(super) async fn open_with_retries(
                     opening_retries,
                 });
             }
+            Err(error) if error.code == "websocket_context_seed_unavailable" => {
+                // No generating request has been sent. The original input is
+                // still intact, so the existing HTTP bridge is a safe fallback.
+                tracker.attempt_error(&error);
+                prepared.execution = prepared.execution.renew_open();
+            }
             Err(error) if !prepared.continuation_recovered
                 && ((error.status == 426 && error.code == "websocket_upstream_rejected")
                     || (error.code == "websocket_pool_unavailable"
                         && prepared.source_body.get("previous_response_id").is_none_or(Value::is_null))) => {
                 tracker.attempt_error(&error);
+                prepared.execution = prepared.execution.renew_open();
             }
             Err(error) => return Err(error),
         }
+        // The permitted HTTP fallback is a new opening attempt. A WebSocket
+        // bootstrap may have already used the preceding attempt's budget.
+        prepared.execution = prepared.execution.renew_open();
     }
+    open_http(state, caller, prepared, tracker, policy, deadline, history).await
+}
+
+/// Used after a positively non-generating preload fails on a reused socket.
+/// Preserve the same complete source and ordinary owner-checked HTTP replay.
+pub(super) async fn open_http(
+    state: &Arc<AppState>,
+    _caller: &Caller,
+    prepared: &mut Prepared,
+    tracker: &mut RequestTracker,
+    policy: &ExecutionPolicy,
+    deadline: Deadline,
+    history: &mut History,
+) -> Result<Transport, ServiceError> {
+    history.begin(prepared);
     if prepared.source_body.get("generate") == Some(&Value::Bool(false)) {
         let events = history.prewarm(&prepared.source_body);
         let source = stream::iter(

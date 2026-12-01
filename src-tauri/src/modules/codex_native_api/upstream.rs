@@ -1,4 +1,4 @@
-//! Normalize a Chat upstream into Responses before identity inspection and client adapters.
+//! Normalize upstream responses before identity inspection and client adapters.
 use super::{
     contract::{Route, ServiceError, WireApi},
     diagnostics::transport_failure,
@@ -29,16 +29,27 @@ pub(super) async fn canonical_stream(
     request_body: &Value,
     anthropic_search_scope: Option<String>,
     idle_timeout: Duration,
+    raw_recovery: Option<super::stream_recovery::RawProof>,
 ) -> Result<CanonicalStream, ServiceError> {
-    let chat = route.wire_api == WireApi::Chat && !compact;
+    let chat = route.wire_api == WireApi::Chat && (!compact || route.compact_endpoint.is_none());
     let anthropic = route.wire_api == WireApi::Anthropic;
+    // The bootstrap probe can rebuild the HTTP response without its request URL.
+    // The selected route supplies the upstream base for regular Responses calls.
+    let deepseek_responses = !compact
+        && !route.chatgpt
+        && !route.chatgpt_plan
+        && route.wire_api == WireApi::Responses
+        && crate::modules::codex_account::is_official_deepseek_base_url(&route.base_url);
+    let mut search_context = None;
     let chat_context = if chat {
-        super::chat_upstream::ToolContext::from_responses(request_body)
-    } else {
-        super::chat_upstream::ToolContext::default()
-    };
+        if super::chatgpt_plan_tools::has_client_declaration(request_body) {
+            let mut tools_body = request_body.clone();
+            search_context = Some(super::chatgpt_plan_tools::prepare(&mut tools_body)?);
+            super::chat_upstream::ToolContext::from_responses(&tools_body)
+        } else { super::chat_upstream::ToolContext::from_responses(request_body) }
+    } else { super::chat_upstream::ToolContext::default() };
     let convert = response.status().is_success()
-        && (chat || anthropic
+        && (chat || anthropic || deepseek_responses
             || grok_context.is_some()
             || plan_tools_context.is_some()
             || multi_agent_context.is_active());
@@ -53,6 +64,9 @@ pub(super) async fn canonical_stream(
         });
     }
     if !is_sse {
+        if let Some(proof) = &raw_recovery {
+            proof.deny();
+        }
         let mut data = Vec::new();
         loop {
             let mut stop = state.stop.clone();
@@ -88,7 +102,11 @@ pub(super) async fn canonical_stream(
         let mut value: Value = serde_json::from_slice(&data).map_err(|_| {
             ServiceError::new(
                 502,
-                "invalid_chat_upstream_response",
+                if deepseek_responses {
+                    "invalid_upstream_response"
+                } else {
+                    "invalid_chat_upstream_response"
+                },
                 "Upstream returned invalid JSON",
             )
         })?;
@@ -120,11 +138,20 @@ pub(super) async fn canonical_stream(
         } else {
             value
         };
+        if chat {
+            if let Some(context) = search_context.as_mut() {
+                canonical = super::chatgpt_plan_tools::restore_event(context, canonical)?.pop()
+                    .ok_or_else(|| ServiceError::new(502,"invalid_chat_upstream_response","Chat adapter returned no response"))?;
+            }
+        }
+        if deepseek_responses {
+            super::deepseek_responses::normalize_output(&mut canonical);
+        }
         // Adapters can restore echoed tool declarations from their own wire
         // context. Keep the client-facing namespace canonical there as well.
         multi_agent_context.restore(&mut canonical);
         if anthropic {state.anthropic_search.record(anthropic_search_scope.as_deref(),&canonical);}
-        if anthropic && (compact || super::anthropic_compact::triggered(request_body)) {
+        if (anthropic || chat) && (compact || super::anthropic_compact::triggered(request_body)) {
             canonical = super::anthropic_compact::finish(canonical, &route.model)?;
             if !compact {
                 let events=super::anthropic_compact::events(canonical,&route.model)?;
@@ -164,11 +191,13 @@ pub(super) async fn canonical_stream(
             Transform::Chat(super::chat_upstream::ResponsesStreamAdapter::with_context(
                 route.model.clone(),
                 chat_context,
-            ))
+            ), search_context)
         } else if let Some(context) = plan_tools_context {
             Transform::Plan(context)
         } else if let Some(context) = grok_context {
             Transform::Grok(context)
+        } else if deepseek_responses {
+            Transform::DeepSeekResponses
         } else {
             Transform::Responses
         },
@@ -179,6 +208,7 @@ pub(super) async fn canonical_stream(
         },
     );
     state.multi_agent_context = multi_agent_context;
+    state.raw_recovery = raw_recovery;
     let bytes = stream::unfold(state, |mut state| async move {
         loop {
             if let Some(item) = state.pending.pop_front() {
@@ -191,9 +221,14 @@ pub(super) async fn canonical_stream(
             let result: Result<(), ServiceError> = match state.source.next().await {
                 Some(Ok(bytes)) => match state.decoder.push_frames(&bytes) {
                     Ok(events) => {
+                        // Inspect the entire raw batch and its pending tail before
+                        // restore can hide an event-only frame or partial JSON.
+                        if let Some(proof) = &state.raw_recovery {
+                            proof.observe(&events, &state.decoder, bytes.len());
+                        }
                         let mut failure = None;
                         for frame in events {
-                            if matches!(&state.adapter, Transform::Chat(_)) {
+                            if matches!(&state.adapter, Transform::Chat(..)) {
                                 if let Some(error) =
                                     super::upstream_errors::chat_frame_failure(&frame)
                                 {
@@ -234,22 +269,36 @@ pub(super) async fn canonical_stream(
                         }
                         failure.map_or(Ok(()), Err)
                     }
-                    Err(error) => Err(error),
+                    Err(error) => {
+                        if let Some(proof) = &state.raw_recovery {
+                            proof.deny();
+                        }
+                        Err(error)
+                    }
                 },
-                Some(Err(error)) => Err(transport_failure(
-                    502,
-                    "upstream_stream_error",
-                    "Upstream response stream disconnected",
-                    &error,
-                )),
+                Some(Err(error)) => {
+                    let error = transport_failure(
+                        502,
+                        "upstream_stream_error",
+                        "Upstream response stream disconnected",
+                        &error,
+                    );
+                    if let Some(proof) = &state.raw_recovery {
+                        proof.transport_failure(&error);
+                    }
+                    Err(error)
+                }
                 None => {
+                    if let Some(proof) = &state.raw_recovery {
+                        proof.deny();
+                    }
                     state.finished = true;
                     match state.decoder.finish_frames() {
                         Err(error) => Err(error),
                         Ok(events) => {
                             let mut result = Ok(());
                             for frame in events {
-                                if matches!(&state.adapter, Transform::Chat(_)) {
+                                if matches!(&state.adapter, Transform::Chat(..)) {
                                     if let Some(error) =
                                         super::upstream_errors::chat_frame_failure(&frame)
                                     {
@@ -287,6 +336,12 @@ pub(super) async fn canonical_stream(
                 }
             };
             if let Err(error) = result {
+                if error.code != "upstream_stream_error" || error.transport_failure_kind().is_none()
+                {
+                    if let Some(proof) = &state.raw_recovery {
+                        proof.deny();
+                    }
+                }
                 state.finished = true;
                 if let Some(event) = structured_failure {
                     enqueue(&mut state.pending, vec![event]);
@@ -414,6 +469,7 @@ struct ChatStream {
     decoder: SseDecoder,
     adapter: Transform,
     multi_agent_context: super::multi_agent_compat::Context,
+    raw_recovery: Option<super::stream_recovery::RawProof>,
     pending: VecDeque<Result<Bytes, std::io::Error>>,
     finished: bool,
 }
@@ -426,6 +482,7 @@ impl ChatStream {
             decoder: SseDecoder::without_output_repair(limit),
             adapter,
             multi_agent_context: Default::default(),
+            raw_recovery: None,
             pending: VecDeque::new(),
             finished: false,
         }
@@ -440,10 +497,18 @@ impl ChatStream {
     }
 }
 
+fn restore_chat_search(events: Vec<Value>, context: &mut Option<super::chatgpt_plan_tools::Context>) -> Result<Vec<Value>, ServiceError> {
+    let Some(context) = context else { return Ok(events); };
+    let mut restored = Vec::new();
+    for event in events { restored.extend(super::chatgpt_plan_tools::restore_event(context,event)?); }
+    Ok(restored)
+}
+
 enum Transform {
     Responses,
+    DeepSeekResponses,
     Anthropic(super::anthropic::ResponsesStreamAdapter),
-    Chat(super::chat_upstream::ResponsesStreamAdapter),
+    Chat(super::chat_upstream::ResponsesStreamAdapter, Option<super::chatgpt_plan_tools::Context>),
     Grok(super::grok_wire::Context),
     Plan(super::chatgpt_plan_tools::Context),
 }
@@ -451,24 +516,29 @@ impl Transform {
     fn push(&mut self, value: &Value) -> Result<Vec<Value>, ServiceError> {
         match self {
             Self::Responses => Ok(vec![value.clone()]),
+            Self::DeepSeekResponses => {
+                let mut value = value.clone();
+                super::deepseek_responses::normalize_output(&mut value);
+                Ok(vec![value])
+            }
             Self::Anthropic(adapter) => adapter.push(value),
-            Self::Chat(adapter) => adapter.push(value),
+            Self::Chat(adapter, context) => restore_chat_search(adapter.push(value)?, context),
             Self::Grok(context) => super::grok_wire::restore_event(context, value.clone()),
             Self::Plan(context) => super::chatgpt_plan_tools::restore_event(context, value.clone()),
         }
     }
     fn finish(&mut self) -> Result<Vec<Value>, ServiceError> {
         match self {
-            Self::Chat(adapter) => adapter.finish(),
+            Self::Chat(adapter, context) => restore_chat_search(adapter.finish()?, context),
             Self::Anthropic(adapter) => adapter.finish(),
-            Self::Grok(_) | Self::Plan(_) | Self::Responses => Ok(Vec::new()),
+            Self::Grok(_) | Self::Plan(_) | Self::Responses | Self::DeepSeekResponses => Ok(Vec::new()),
         }
     }
     fn finish_done(&mut self) -> Result<Vec<Value>, ServiceError> {
         match self {
-            Self::Chat(adapter) => adapter.finish_done(),
+            Self::Chat(adapter, context) => restore_chat_search(adapter.finish_done()?, context),
             Self::Anthropic(adapter) => adapter.finish(),
-            Self::Grok(_) | Self::Plan(_) | Self::Responses => Ok(Vec::new()),
+            Self::Grok(_) | Self::Plan(_) | Self::Responses | Self::DeepSeekResponses => Ok(Vec::new()),
         }
     }
 }

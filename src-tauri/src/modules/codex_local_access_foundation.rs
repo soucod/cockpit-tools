@@ -18,12 +18,13 @@ use crate::models::codex_local_access::{
     CodexLocalAccessModelStats, CodexLocalAccessPortCleanupResult,
     CodexLocalAccessProfileAttachment, CodexLocalAccessProviderGateway,
     CodexLocalAccessProviderGatewayModelCapability, CodexLocalAccessProxyRoute,
-    CodexLocalAccessQuotaReserve, CodexLocalAccessQuotaReserveStatus, CodexLocalAccessRequestKind, CodexLocalAccessRoutingStrategy, CodexLocalAccessScope,
+    CodexLocalAccessQuotaFloors, CodexLocalAccessQuotaReserve, CodexLocalAccessQuotaReserveStatus, CodexLocalAccessRequestKind, CodexLocalAccessRoutingStrategy, CodexLocalAccessScope,
     CodexLocalAccessState, CodexLocalAccessStats, CodexLocalAccessStatsWindow,
     CodexLocalAccessTestFailure, CodexLocalAccessTestResult, CodexLocalAccessTimeoutPreset,
     CodexLocalAccessTimeouts, CodexLocalAccessUsageEvent, CodexLocalAccessUsageEventPage,
     CodexLocalAccessUsageStats, CodexLocalAccessUsageTrendPoint, CodexTokenBreakdown,
     DEFAULT_CODEX_IMAGE_GENERATION_MODEL, DEFAULT_MAX_ACCOUNT_CONCURRENCY,
+    DEFAULT_MAX_RETRY_INTERVAL_MS,
 };
 use crate::models::{CodexInstanceApiRoute, CodexInstanceModelRouting};
 use crate::modules::atomic_write::{
@@ -263,6 +264,8 @@ const CODEX_PROVIDER_MODEL_SHELL_POOL: &[&str] = &["gpt-5.6-sol", "gpt-5.6-terra
 // account already exposes those exact models, without assigning them to unrelated
 // overflow models. The retired model remains valid only for explicit API providers.
 const CODEX_PROVIDER_IDENTITY_ONLY_MODEL_IDS: &[&str] = &[
+    crate::modules::codex_model_catalog::GPT_6_2_SOL_MODEL_ID,
+    crate::modules::codex_model_catalog::GPT_6_2_ASTRA_MODEL_ID,
     "gpt-6.1-sol",
     "gpt-6.1-terra",
     "gpt-6-astra",
@@ -337,7 +340,6 @@ const SESSION_AFFINITY_TTL_MAX_MS: i64 = 24 * 60 * 60 * 1000;
 const DEFAULT_SESSION_AFFINITY_TTL_MS: i64 = 60 * 60 * 1000;
 const MAX_RETRY_INTERVAL_MIN_MS: u64 = 0;
 const MAX_RETRY_INTERVAL_MAX_MS: u64 = 30 * 1000;
-const DEFAULT_MAX_RETRY_INTERVAL_MS: u64 = 3 * 1000;
 const MAX_CONCURRENT_IMAGE_REQUESTS_PER_ACCOUNT: u16 = 16;
 const MAX_ACCOUNT_CONCURRENCY_LIMIT: u16 = 64;
 const ACCOUNT_CONCURRENCY_WAIT_MIN_MS: u64 = 0;
@@ -363,7 +365,7 @@ const RESPONSE_AFFINITY_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_RESPONSE_AFFINITY_BINDINGS: usize = 4096;
 const PREPARED_ACCOUNT_CACHE_TTL_MS: i64 = 30 * 1000;
 const STATE_RECENT_USAGE_EVENT_LIMIT: usize = 100;
-const DEFAULT_MODEL_PRICING_VERSION: u64 = 8;
+const DEFAULT_MODEL_PRICING_VERSION: u64 = 9;
 const MODEL_PRICING_REPRICE_BATCH_SIZE: i64 = 1_000;
 const MODEL_PRICING_REPRICE_PARALLEL_MIN_ROWS: usize = 2_000;
 const LOCAL_ACCESS_LOGS_DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -418,20 +420,6 @@ const CODEX_IMAGE_MODEL_ID: &str = "gpt-image-2.5";
 const LEGACY_CODEX_IMAGE_MODEL_ID: &str = "gpt-image-2";
 const CODEX_GPT_RESERVE_MODEL_ID: &str = "gpt-reserve";
 const CODEX_AUTO_REVIEW_MODEL_ID: &str = "codex-auto-review";
-/// API 服务 / 本地网关 profile 向客户端展示的 GPT 系列模型。
-///
-/// 只保留官方客户端推荐集里的这几个模型，显示名与官方客户端保持一致（`GPT-` 前缀、空格分隔）；
-/// 其它历史模型仍然可以路由，只是不再出现在客户端模型选择器里。
-const LOCAL_GATEWAY_VISIBLE_GPT_MODELS: &[(&str, &str)] = &[
-    ("gpt-6.1-sol", "GPT-6.1 Sol"),
-    ("gpt-6.1-terra", "GPT-6.1 Terra"),
-    ("gpt-6-astra", "GPT-6 Astra"),
-    ("gpt-6-sol", "GPT-6 Sol"),
-    ("gpt-6-luna", "GPT-6 Luna"),
-    ("gpt-5.6-sol", "GPT-5.6 Sol"),
-    ("gpt-5.6-terra", "GPT-5.6 Terra"),
-    ("gpt-5.6-luna", "GPT-5.6 Luna"),
-];
 const DEFAULT_IMAGES_MAIN_MODEL: &str = "gpt-5.6-luna";
 
 fn effective_image_generation_main_model(model: Option<&str>) -> &str {
@@ -741,6 +729,8 @@ struct CodexLocalAccessTakeoverBackups {
     version: u32,
     #[serde(default)]
     profiles: Vec<CodexLocalAccessProfileTakeoverBackup>,
+    #[serde(skip)]
+    unreadable_profiles: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -984,19 +974,10 @@ struct ParsedRequest {
 }
 
 fn request_uses_responses_lite(request: &ParsedRequest) -> bool {
-    request
-        .headers
-        .keys()
-        .any(|name| name.eq_ignore_ascii_case(CODEX_RESPONSES_LITE_HEADER))
-}
-
-fn request_body_uses_responses_lite(request: &ParsedRequest) -> bool {
-    request_uses_responses_lite(request)
-        || parse_request_body_json(&request.body)
-            .as_ref()
-            .and_then(|body| body.get("model"))
-            .and_then(Value::as_str)
-            .is_some_and(codex_protocol::codex_model_uses_responses_lite)
+    request.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case(CODEX_RESPONSES_LITE_HEADER)
+            && value.trim().eq_ignore_ascii_case("true")
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -1037,6 +1018,7 @@ struct RoutingCandidate {
     plan_rank: Option<i32>,
     remaining_quota: Option<i32>,
     subscription_expiry_ms: Option<i64>,
+    five_hour_reset_at: Option<i64>,
 }
 
 fn gateway_runtime() -> &'static TokioMutex<GatewayRuntime> {
@@ -1344,7 +1326,7 @@ fn macos_proxy_url_from_scutil_map(
 }
 
 #[cfg(target_os = "macos")]
-fn system_proxy_url_for_target(target_url: &str) -> Option<String> {
+pub(crate) fn system_proxy_url_for_target(target_url: &str) -> Option<String> {
     let output = StdCommand::new("scutil").arg("--proxy").output().ok()?;
     if !output.status.success() {
         return None;
@@ -1422,7 +1404,220 @@ fn windows_proxy_url_from_server(proxy_server: &str, target_scheme: &str) -> Opt
 }
 
 #[cfg(target_os = "windows")]
-fn system_proxy_url_for_target(target_url: &str) -> Option<String> {
+fn windows_internet_settings_proxy_from_registry(
+    target_scheme: &str,
+    bypass_target: Option<&Url>,
+) -> Result<Option<String>, String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+        REG_VALUE_TYPE,
+    };
+
+    fn to_wide(value: &str) -> Vec<u16> {
+        OsStr::new(value)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let mut hkey = HKEY::default();
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if open_status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if open_status != ERROR_SUCCESS {
+        return Err(format!("RegOpenKeyExW failed: {:?}", open_status));
+    }
+
+    struct KeyGuard(HKEY);
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+    let _guard = KeyGuard(hkey);
+
+    let enable_name = to_wide("ProxyEnable");
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut dword_buf = [0u8; 4];
+    let mut dword_len = dword_buf.len() as u32;
+    let enable_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(enable_name.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some(dword_buf.as_mut_ptr()),
+            Some(&mut dword_len),
+        )
+    };
+    if enable_status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if enable_status != ERROR_SUCCESS || value_type != REG_DWORD || dword_len != 4 {
+        return Err(format!("RegQueryValueExW(ProxyEnable) failed: {:?}", enable_status));
+    }
+    let enabled = u32::from_le_bytes(dword_buf);
+    if enabled == 0 {
+        return Ok(None);
+    }
+
+    let Some(proxy_server) = windows_proxy_registry_string(hkey, "ProxyServer")? else {
+        return Ok(None);
+    };
+    if let Some(target) = bypass_target {
+        let bypass = windows_proxy_registry_string(hkey, "ProxyOverride")?.unwrap_or_default();
+        return Ok(windows_proxy_url_for_request(
+            &proxy_server,
+            &bypass,
+            target,
+        ));
+    }
+    Ok(windows_proxy_url_from_server(&proxy_server, target_scheme))
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn windows_proxy_url_for_request(proxy_server: &str, bypass: &str, target: &Url) -> Option<String> {
+    let host = target.host_str()?;
+    let host_with_port = target
+        .port_or_known_default()
+        .map(|port| format!("{host}:{port}"));
+    for entry in bypass
+        .split(';')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        if entry.eq_ignore_ascii_case("<local>") {
+            if matches!(target.host(), Some(url::Host::Domain(domain)) if !domain.contains('.')) {
+                return None;
+            }
+            continue;
+        }
+        let pattern = if let Some((scheme, pattern)) = entry.split_once("://") {
+            if !scheme.eq_ignore_ascii_case(target.scheme()) {
+                continue;
+            }
+            pattern
+        } else {
+            entry
+        };
+        let pattern = regex::escape(pattern).replace(r"\*", ".*");
+        let matcher = regex::RegexBuilder::new(&format!("^{pattern}$"))
+            .case_insensitive(true)
+            .build()
+            .ok()?;
+        if matcher.is_match(host)
+            || host_with_port
+                .as_deref()
+                .is_some_and(|value| matcher.is_match(value))
+        {
+            return None;
+        }
+    }
+    windows_proxy_url_from_server(proxy_server, target.scheme())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_proxy_registry_string(
+    hkey: windows::Win32::System::Registry::HKEY,
+    name: &str,
+) -> Result<Option<String>, String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        RegQueryValueExW, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    };
+
+    let value_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut byte_len: u32 = 0;
+    let size_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut value_type),
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if size_status == ERROR_FILE_NOT_FOUND || byte_len == 0 {
+        return Ok(None);
+    }
+    if size_status != ERROR_SUCCESS
+        || (value_type != REG_SZ && value_type != REG_EXPAND_SZ)
+        || byte_len > 16 * 1024
+    {
+        return Err(format!(
+            "RegQueryValueExW({name} size) failed: {size_status:?}"
+        ));
+    }
+
+    let mut raw_bytes = vec![0u8; byte_len as usize];
+    let read_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some(raw_bytes.as_mut_ptr()),
+            Some(&mut byte_len),
+        )
+    };
+    if read_status != ERROR_SUCCESS {
+        return Err(format!("RegQueryValueExW({name}) failed: {read_status:?}"));
+    }
+    raw_bytes.truncate(byte_len as usize);
+    let wide_len = raw_bytes.len() / 2;
+    let mut wide_chars = Vec::with_capacity(wide_len);
+    for chunk in raw_bytes.chunks_exact(2) {
+        let ch = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if ch == 0 {
+            break;
+        }
+        wide_chars.push(ch);
+    }
+    Ok(Some(String::from_utf16_lossy(&wide_chars)))
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn system_proxy_url_for_target(target_url: &str) -> Option<String> {
+    windows_system_proxy_url_for_target(target_url, None)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_system_proxy_url_for_target_with_bypass(target_url: &str) -> Option<String> {
+    let target = Url::parse(target_url).ok()?;
+    windows_system_proxy_url_for_target(target_url, Some(&target))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_system_proxy_url_for_target(
+    target_url: &str,
+    bypass_target: Option<&Url>,
+) -> Option<String> {
+    let target_scheme = system_proxy_target_scheme(target_url);
+    if let Ok(resolved) =
+        windows_internet_settings_proxy_from_registry(&target_scheme, bypass_target)
+    {
+        return resolved;
+    }
+
     let mut command = StdCommand::new("reg");
     {
         use std::os::windows::process::CommandExt;
@@ -1439,17 +1634,24 @@ fn system_proxy_url_for_target(target_url: &str) -> Option<String> {
         return None;
     }
 
-    let target_scheme = system_proxy_target_scheme(target_url);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let values = windows_reg_query_map(&stdout);
     if !windows_reg_dword_enabled(values.get("ProxyEnable")) {
         return None;
     }
-    windows_proxy_url_from_server(values.get("ProxyServer")?, &target_scheme)
+    let proxy_server = values.get("ProxyServer")?;
+    if let Some(target) = bypass_target {
+        let bypass = values
+            .get("ProxyOverride")
+            .map(String::as_str)
+            .unwrap_or_default();
+        return windows_proxy_url_for_request(proxy_server, bypass, target);
+    }
+    windows_proxy_url_from_server(proxy_server, &target_scheme)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn system_proxy_url_for_target(_target_url: &str) -> Option<String> {
+pub(crate) fn system_proxy_url_for_target(_target_url: &str) -> Option<String> {
     None
 }
 
@@ -1458,13 +1660,10 @@ fn current_upstream_http_client_signature(
     connect_timeout: Duration,
 ) -> UpstreamHttpClientSignature {
     let connect_timeout_ms = duration_to_millis(connect_timeout);
-    if let Some(proxy_url) = upstream_proxy_url
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(proxy_url) = normalize_upstream_proxy_url(upstream_proxy_url.map(str::to_owned)) {
         return UpstreamHttpClientSignature {
             proxy_source: UpstreamProxySource::ApiService,
-            proxy_url: Some(proxy_url.to_string()),
+            proxy_url: Some(proxy_url),
             connect_timeout_ms,
         };
     }
@@ -1748,6 +1947,12 @@ fn preserve_runtime_collection_fields(
     collection.request_payload_logging = current.request_payload_logging;
     collection.capability_fallback = current.capability_fallback.clone();
     collection.multi_agent = current.multi_agent.clone();
+    collection.account_quota_floors = current.account_quota_floors.clone();
+    prune_account_quota_floors(collection);
+    collection.account_speeds = current.account_speeds.clone();
+    prune_account_speeds(collection);
+    collection.account_concurrency_limits = current.account_concurrency_limits.clone();
+    prune_account_concurrency_limits(collection);
     prune_multi_agent_references(collection);
     prune_capability_fallback_references(collection);
     // Image main-model choices use their own field transaction, like the catalog.
@@ -1760,6 +1965,7 @@ fn preserve_runtime_collection_fields(
     {
         copy_image_model_catalog_fields(collection, current);
     }
+    merge_workbuddy_delegate_revocations(collection, &current.api_keys, &current.workbuddy_delegate_revoked_key_ids);
     for api_key in &mut collection.api_keys {
         if let Some(current_api_key) = current.api_keys.iter().find(|item| item.id == api_key.id) {
             api_key.token_used = api_key.token_used.max(current_api_key.token_used);
@@ -1775,6 +1981,7 @@ fn sync_runtime_collection(
 ) {
     if runtime.collection.as_ref().is_some_and(|current| {
         collection.chatgpt_plan_service_revision < current.chatgpt_plan_service_revision
+            || collection.account_pool_revision < current.account_pool_revision
     }) {
         // A writer may have persisted before the authorization transaction but
         // reached runtime publication afterwards. Keep the committed membership.
@@ -1791,6 +1998,7 @@ fn sync_runtime_collection(
     collection.native_gateway_default_migrated = true;
     sync_quota_reserve_policy(&collection);
     REQUEST_PAYLOAD_LOGGING_ENABLED.store(collection.request_payload_logging, Ordering::SeqCst);
+    NATIVE_RESPONSE_TIMINGS_ENABLED.store(collection.debug_logs, Ordering::Relaxed);
     if let Some(handle) = runtime.native_handle.as_ref() {
         handle.set_cooling_disabled(collection.disable_cooling);
         handle.set_session_affinity_enabled(collection.session_affinity);
@@ -2129,6 +2337,7 @@ pub struct CodexOfficialWakeupChatResult {
     pub account: CodexAccount,
     pub reply: String,
     pub duration_ms: u64,
+    pub http_status: u16,
 }
 
 /// API 直连唤醒：优先使用所选账号绑定的独立官方授权，未绑定时使用原 Codex 凭据。
@@ -2275,6 +2484,7 @@ pub async fn run_official_wakeup_chat(
         account,
         reply,
         duration_ms: started_at.elapsed().as_millis() as u64,
+        http_status: status.as_u16(),
     })
 }
 
@@ -2297,21 +2507,22 @@ async fn schedule_stats_flush_if_needed() {
         loop {
             tokio::time::sleep(STATS_FLUSH_INTERVAL).await;
 
-            let (stats_snapshot, collection_snapshot) = {
+            let (stats_snapshot, key_usage_snapshot) = {
                 let mut runtime = gateway_runtime().lock().await;
                 if !runtime.stats_dirty && !runtime.collection_dirty {
                     runtime.stats_flush_inflight = false;
                     return;
                 }
-                let collection_snapshot = runtime
-                    .collection_dirty
-                    .then(|| runtime.collection.clone())
-                    .flatten();
+                let key_usage_snapshot = runtime
+                    .collection
+                    .as_ref()
+                    .filter(|_| runtime.collection_dirty)
+                    .map(|collection| collection.api_keys.clone());
                 runtime.stats_dirty = false;
                 runtime.collection_dirty = false;
                 (
                     stats_snapshot_without_events(&runtime.stats),
-                    collection_snapshot,
+                    key_usage_snapshot,
                 )
             };
 
@@ -2322,12 +2533,14 @@ async fn schedule_stats_flush_if_needed() {
                 ));
                 let mut runtime = gateway_runtime().lock().await;
                 runtime.stats_dirty = true;
-                runtime.collection_dirty |= collection_snapshot.is_some();
+                runtime.collection_dirty |= key_usage_snapshot.is_some();
                 runtime.stats_flush_inflight = false;
                 return;
             }
-            if let Some(collection_snapshot) = collection_snapshot.as_ref() {
-                if let Err(err) = save_collection_to_disk(collection_snapshot) {
+            if let Some(key_usage_snapshot) = key_usage_snapshot {
+                let result = local_access_file_path()
+                    .and_then(|path| save_collection_key_usage_to_path(&path, &key_usage_snapshot));
+                if let Err(err) = result {
                     logger::log_codex_api_warn(&format!(
                         "[CodexLocalAccess] background API key token usage save failed: {}",
                         err
@@ -2410,18 +2623,15 @@ fn api_service_experimental_model_catalog() -> Option<Vec<String>> {
 
 /// 客户端模型选择器里展示的 GPT 模型 ID（官方推荐集）。
 fn local_gateway_visible_gpt_model_ids() -> Vec<String> {
-    LOCAL_GATEWAY_VISIBLE_GPT_MODELS
-        .iter()
-        .map(|(model_id, _)| model_id.to_string())
+    local_gateway_visible_gpt_model_definitions()
+        .into_iter()
+        .map(|(model_id, _)| model_id)
         .collect()
 }
 
 /// 客户端模型目录（profile `model_catalog_json`）里的 GPT 条目：模型 ID + 官方显示名。
 fn local_gateway_visible_gpt_model_definitions() -> Vec<(String, String)> {
-    LOCAL_GATEWAY_VISIBLE_GPT_MODELS
-        .iter()
-        .map(|(model_id, display_name)| (model_id.to_string(), display_name.to_string()))
-        .collect()
+    crate::modules::codex_model_catalog::recommended_models()
 }
 
 /// API 服务对外展示的模型清单：官方推荐 GPT 集 + 客户端内部需要的隐藏模型。
@@ -2481,7 +2691,11 @@ pub(crate) fn refresh_api_service_experimental_model_ids() {
     if let Ok(store) = crate::modules::codex_instance::load_instance_store() {
         profile_dirs.extend(store.instances.into_iter().filter_map(|instance| {
             let profile = instance.user_data_dir.trim();
-            (!profile.is_empty()).then(|| PathBuf::from(profile))
+            let uses_api_service = instance
+                .bind_account_id
+                .as_deref()
+                .is_some_and(crate::modules::codex_instance::is_api_service_bind_account_id);
+            (uses_api_service && !profile.is_empty()).then(|| PathBuf::from(profile))
         }));
     }
 
@@ -2645,7 +2859,7 @@ fn base_codex_model_ids_for_collection(
         .iter()
         .filter_map(|id| codex_account::load_account(id))
         .filter(|account| {
-            is_local_access_eligible_account(account, collection.restrict_free_accounts)
+            is_local_access_eligible_account(account)
         })
         .collect();
     model_ids = automatic_api_service_pool_model_ids(&accounts, model_ids);
@@ -2760,21 +2974,26 @@ fn apply_model_aliases_to_ids(
         return model_ids;
     }
 
-    let alias_map: HashMap<String, &CodexLocalAccessModelAlias> = aliases
-        .iter()
-        .map(|alias| (alias.source_model.to_ascii_lowercase(), alias))
-        .collect();
+    let mut alias_map: HashMap<String, Vec<&CodexLocalAccessModelAlias>> = HashMap::new();
+    for alias in aliases {
+        alias_map
+            .entry(alias.source_model.to_ascii_lowercase())
+            .or_default()
+            .push(alias);
+    }
     let mut seen = HashSet::new();
     let mut visible = Vec::new();
 
     for model in model_ids {
         let key = model.to_ascii_lowercase();
-        if let Some(alias) = alias_map.get(&key) {
-            if alias.fork && seen.insert(key) {
+        if let Some(aliases) = alias_map.get(&key) {
+            if aliases.iter().any(|alias| alias.fork) && seen.insert(key) {
                 visible.push(model.clone());
             }
-            if seen.insert(alias.alias.to_ascii_lowercase()) {
-                visible.push(alias.alias.clone());
+            for alias in aliases {
+                if seen.insert(alias.alias.to_ascii_lowercase()) {
+                    visible.push(alias.alias.clone());
+                }
             }
         } else if seen.insert(key) {
             visible.push(model);
@@ -2897,7 +3116,7 @@ fn visible_codex_model_ids_for_api_key_with_supported_models(
             .iter()
             .filter(|account| scoped_account_ids.contains(&account.id))
             .filter(|account| {
-                is_local_access_eligible_account(account, collection.restrict_free_accounts)
+                is_local_access_eligible_account(account)
             })
             .cloned()
             .collect();

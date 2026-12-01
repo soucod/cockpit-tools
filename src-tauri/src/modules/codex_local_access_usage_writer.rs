@@ -9,6 +9,24 @@ const USAGE_WRITER_BATCH_TIME: Duration = Duration::from_millis(25);
 static USAGE_WRITER_FAILED: AtomicBool = AtomicBool::new(false);
 static USAGE_IN_FLIGHT: std::sync::LazyLock<Arc<Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(Semaphore::new(USAGE_WRITER_CAPACITY)));
+
+fn notify_account_window_usage_committed() {
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    let Some(app) = crate::get_app_handle().cloned() else {
+        return;
+    };
+    if PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Allow a newer commit to schedule its own notification before emitting.
+        PENDING.store(false, Ordering::Release);
+        let _ = app.emit("codex-local-access-usage-committed", ());
+        schedule_monthly_token_alert_check();
+    });
+}
+
 struct UsageCallerPermit {
     _storage: OwnedSemaphorePermit,
     _key: Option<Arc<dyn Send + Sync>>,
@@ -57,6 +75,9 @@ fn usage_log_encoded_bytes(event: &CodexLocalAccessUsageEvent) -> Result<usize, 
     }
     let mut counter = Counter(0);
     serde_json::to_writer(&mut counter, event).map_err(|e| e.to_string())?;
+    if let Some(detail) = &event.rejection_diagnostics {
+        serde_json::to_writer(&mut counter, detail).map_err(|e| e.to_string())?;
+    }
     Ok(counter.0)
 }
 
@@ -95,12 +116,23 @@ fn usage_log_admission() -> Result<(), native_contract::ServiceError> {
 
 async fn queue_local_access_usage_event(event: CodexLocalAccessUsageEvent) -> Result<(), String> {
     let result = async {
+        let epoch = REQUEST_LOG_WRITE_EPOCH.load(Ordering::Acquire);
+        if event.local_rejection
+            && event.timestamp <= REQUEST_LOG_RECORDS_CLEARED_BEFORE.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        if event.rejection_diagnostics.is_some() {
+            // Reuse the existing periodic retention worker. Pruning is optional
+            // maintenance, never part of a usage batch's 25 ms SQL budget.
+            let _ = request_diagnostics_writer();
+        }
         let bytes = usage_log_encoded_bytes(&event)?;
         let sender = usage_log_sender().ok_or("usage writer unavailable")?;
         let write = UsageLogWrite {
             event,
             bytes,
-            epoch: REQUEST_LOG_WRITE_EPOCH.load(Ordering::Acquire),
+            epoch,
             official: None,
         };
         tokio::time::timeout(Duration::from_secs(2), sender.send(write))
@@ -111,7 +143,7 @@ async fn queue_local_access_usage_event(event: CodexLocalAccessUsageEvent) -> Re
     }
     .await;
     if let Err(error) = &result {
-        logger::log_codex_api_warn(&format!("请求日志未入队，内存用量已保留: {error}"));
+        logger::log_codex_api_warn(&format!("请求日志未入队: {error}"));
     }
     result
 }
@@ -121,7 +153,9 @@ fn write_usage_log_batch(
     batch: &[UsageLogWrite],
     epoch: u64,
 ) -> Result<usize, String> {
-    write_usage_log_batch_limited(conn, batch, epoch, USAGE_WRITER_BATCH_ROWS)
+    write_usage_log_batch_limited(
+        conn, batch, epoch, USAGE_WRITER_BATCH_ROWS, &AtomicBool::new(false),
+    )
 }
 
 fn write_usage_log_batch_limited(
@@ -129,9 +163,10 @@ fn write_usage_log_batch_limited(
     batch: &[UsageLogWrite],
     epoch: u64,
     limit: usize,
+    budget_expired: &AtomicBool,
 ) -> Result<usize, String> {
     ensure_remote_analytics_schema(conn).map_err(|e| e.to_string())?;
-    with_request_log_sql_budget(conn, USAGE_WRITER_BATCH_TIME, || {
+    with_request_log_sql_budget_status(conn, USAGE_WRITER_BATCH_TIME, budget_expired, || {
         let start = Instant::now();
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         let mut count = 0;
@@ -191,7 +226,8 @@ fn run_usage_log_writer(mut receiver: tokio::sync::mpsc::Receiver<UsageLogWrite>
                 write.official = official_stats_account_id(&write.event.account_id);
             }
         }
-        let result = (|| -> Result<Option<usize>, String> {
+        let budget_expired = AtomicBool::new(false);
+        let result = (|| -> Result<Option<(usize, bool)>, String> {
             let Ok(_guard) = local_access_logs_db_write_lock().try_lock() else {
                 return Ok(None);
             };
@@ -202,16 +238,26 @@ fn run_usage_log_writer(mut receiver: tokio::sync::mpsc::Receiver<UsageLogWrite>
                     .map_err(|e| e.to_string())?;
                 conn = Some(opened);
             }
-            write_usage_log_batch_limited(
+            let epoch = REQUEST_LOG_WRITE_EPOCH.load(Ordering::Acquire);
+            let count = write_usage_log_batch_limited(
                 conn.as_ref().unwrap(),
                 &batch,
-                REQUEST_LOG_WRITE_EPOCH.load(Ordering::Acquire),
+                epoch,
                 row_limit,
-            )
-            .map(Some)
+                &budget_expired,
+            )?;
+            let has_account_usage = batch[..count].iter().any(|write| {
+                write.epoch == epoch
+                    && !write.event.local_rejection
+                    && !write.event.account_id.is_empty()
+            });
+            Ok(Some((count, has_account_usage)))
         })();
         match result {
-            Ok(Some(count)) => {
+            Ok(Some((count, has_account_usage))) => {
+                if has_account_usage {
+                    notify_account_window_usage_committed();
+                }
                 if USAGE_WRITER_FAILED.swap(false, Ordering::AcqRel) {
                     logger::log_codex_api_info("请求日志写入已恢复");
                 }
@@ -221,18 +267,22 @@ fn run_usage_log_writer(mut receiver: tokio::sync::mpsc::Receiver<UsageLogWrite>
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(error) => {
-                USAGE_WRITER_FAILED.store(true, Ordering::Release);
                 failures = failures.saturating_add(1);
                 row_limit = (row_limit / 2).max(1);
+                let budget_expired = budget_expired.load(Ordering::Relaxed);
+                if !budget_expired {
+                    USAGE_WRITER_FAILED.store(true, Ordering::Release);
+                }
+                let admission_paused = USAGE_WRITER_FAILED.load(Ordering::Acquire);
                 logger::log_codex_api_warn(&format!(
-                    "请求日志批次保留待重试，暂停新请求准入: attempt={failures}, error={error}"
+                    "请求日志批次保留待重试: attempt={failures}, budget_expired={budget_expired}, admission_paused={admission_paused}, error={error}"
                 ));
-                // Three short attempts, then a visible degraded state and low
-                // frequency recovery. Keep accepted rows bounded in this batch.
-                std::thread::sleep(if failures >= 3 {
+                // An interrupted budget retains the batch. Queue capacity
+                // provides backpressure while short, smaller writes retry.
+                std::thread::sleep(if admission_paused && failures >= 3 {
                     Duration::from_secs(30)
                 } else {
-                    Duration::from_millis(100 * u64::from(failures))
+                    Duration::from_millis(100 * u64::from(failures.min(3)))
                 });
             }
         }

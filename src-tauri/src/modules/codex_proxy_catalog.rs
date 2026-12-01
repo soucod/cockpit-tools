@@ -134,6 +134,7 @@ pub struct CatalogView {
 pub struct SourceView {
     native_profile: bool,
     network: super::codex_proxy_network::NetworkOptions,
+    ipv6_default: bool,
     id: String,
     name: String,
     kind: String,
@@ -301,6 +302,9 @@ fn view(store: &Store) -> CatalogView {
                 SourceView {
                     native_profile: s.catalog.native.is_some(),
                     network: s.network.clone(),
+                    ipv6_default: s.catalog.native.as_ref().is_none_or(|profile| {
+                        super::codex_proxy_network::ipv6_default(&profile.config)
+                    }),
                     id: s.id.clone(),
                     name: s.name.clone(),
                     kind: s.kind.clone(),
@@ -608,6 +612,16 @@ async fn source(id: &str) -> Result<Source, String> {
             .ok_or_else(|| "CATALOG_NOT_FOUND".into())
     })
     .await
+}
+/// Identity-only validation for snapshot consumers: refreshing parameters does not rebind an account.
+pub(crate) async fn reference_exists(source_id: &str, item_id: &str) -> Result<bool, String> {
+    let source = match source(source_id).await {
+        Ok(source) => source,
+        Err(error) if error == "CATALOG_NOT_FOUND" => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(source.catalog.nodes.iter().any(|node| node.id == item_id)
+        || source.catalog.groups.iter().any(|group| group.id == item_id))
 }
 fn valid_name(name: &str) -> Result<String, String> {
     let name = name.trim();
@@ -1583,7 +1597,10 @@ pub async fn dependencies(source_id: String) -> Result<SourceDependenciesView, S
     })
     .await?;
     let unified = crate::modules::codex_unified_proxy::ensure_loaded().await?;
-    let client_targets = super::codex_client_proxy::dependencies(&source_id).await?;
+    let mut client_targets = super::codex_client_proxy::dependencies(&source_id).await?;
+    client_targets.extend(super::antigravity_proxy::dependencies(&source_id).await?.into_iter().map(|target| {
+        super::codex_client_proxy::Dependency { target_id: target.target_id, name: target.name }
+    }));
     let final_revision = source(&source_id).await?.revision;
     if final_revision != stored.revision {
         return Err("CATALOG_CHANGED".into());
@@ -1832,13 +1849,10 @@ fn revalidate_groups(catalog: &mut ParsedCatalog) -> Result<(), String> {
 pub async fn set_network(
     source_id: String,
     revision: String,
-    network: super::codex_proxy_network::NetworkOptions,
+    mut network: super::codex_proxy_network::NetworkOptions,
 ) -> Result<CatalogView, String> {
     network.validate()?;
-    let network = super::codex_proxy_network::NetworkOptions {
-        doh: network.doh,
-        interface: String::new(),
-    };
+    network.interface.clear();
     blocking(move || {
         mutate(&path()?, |store| {
             let s = store
@@ -1849,8 +1863,10 @@ pub async fn set_network(
             if s.revision != revision {
                 return Err("CATALOG_CHANGED".into());
             }
-            s.network = network;
-            s.revision = uuid::Uuid::new_v4().to_string();
+            if s.network != network {
+                s.network = network;
+                s.revision = uuid::Uuid::new_v4().to_string();
+            }
             Ok(view(store))
         })
     })
@@ -2027,6 +2043,9 @@ pub async fn auto_refresh_loop() {
                 if refresh(uuid::Uuid::new_v4().to_string(), id).await.is_ok() {
                     // 统一代理引用同一来源时必须同步快照，否则自动刷新后账号仍走旧节点。
                     super::codex_unified_proxy::resync_source(&source_id, false).await;
+                    if super::antigravity_proxy::resync_source(&source_id, false).await.is_err() {
+                        super::logger::log_warn("[AntigravityProxy] source identity check failed");
+                    }
                     if super::codex_client_proxy::resync_source(&source_id, false)
                         .await
                         .is_err()

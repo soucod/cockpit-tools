@@ -33,6 +33,7 @@ fn native_diagnostic_detail(
         first_response_ms: context.first_response_ms,
         failure_phase: context.failure_phase,
         captured_at_ms: context.started_at_ms,
+        connection_recovery: context.connection_recovery.map(|recovery| *recovery),
         truncated: context.truncated
             || context.attempts.len() > REQUEST_DIAGNOSTICS_MAX_ATTEMPTS
             || context.payloads.len() > REQUEST_DIAGNOSTICS_MAX_PAYLOADS,
@@ -41,6 +42,7 @@ fn native_diagnostic_detail(
             .into_iter()
             .take(REQUEST_DIAGNOSTICS_MAX_ATTEMPTS)
             .map(|item| CodexLocalAccessRequestAttempt {
+                image_request: item.image_request,
                 authorization_route: item.authorization_route,
                 service_tier_adaptation: item.service_tier_adaptation,
                 authorization_fallback: item.authorization_fallback.map(|trace| {
@@ -72,8 +74,10 @@ fn native_diagnostic_detail(
                 account_id: item.account_id,
                 account_email: item.account_email,
                 model_id: item.model_id,
+                response_model: item.response_model,
                 request_size: item.request_size,
                 upstream_request_bytes: item.upstream_request_bytes,
+                responses_history_rejection: item.responses_history_rejection,
                 overload_retry: item.overload_retry,
                 transport: item.transport,
                 started_at_ms: item.started_at_ms,
@@ -132,6 +136,21 @@ fn native_diagnostic_detail(
     };
     detail = normalize_request_diagnostics(detail);
     detail
+}
+
+pub(crate) fn native_rejection_diagnostic(context: NativeDiagnosticContext) -> CodexLocalAccessRequestDetail {
+    // Only client correlation and typed unsent-connection metadata cross this path.
+    CodexLocalAccessRequestDetail {
+        request_id: context.request_id,
+        client_identity_captured: context.client_identity_captured,
+        client_session_id: context.client_session_id,
+        client_thread_id: context.client_thread_id,
+        captured_at_ms: context.started_at_ms,
+        failure_phase: context.failure_phase,
+        connection_recovery: context.connection_recovery.map(|recovery| *recovery),
+        truncated: context.truncated,
+        ..Default::default()
+    }
 }
 
 /// Fire-and-forget only optional diagnostics; usage persistence retains its existing guarantee.
@@ -330,7 +349,7 @@ async fn native_management(
                 }
             }
             let accounts = bridge.load_routing_accounts(scope.clone(), caller.id != NATIVE_INTERNAL_CALLER).await?;
-            let cooling: HashSet<String> = bridge
+            let mut cooling: HashSet<String> = bridge
                 .cooldowns
                 .lock()
                 .map_err(|_| {
@@ -340,13 +359,33 @@ async fn native_management(
                 .filter(|(_, state)| state.until > Instant::now())
                 .map(|(key, _)| key.account.clone())
                 .collect();
-            Ok(native_quota_summary(
+            let now = chrono::Utc::now();
+            let now_ms = now.timestamp_millis();
+            // Include the account-level quota cooldowns used by routing.
+            cooling.extend(
+                accounts
+                    .iter()
+                    .filter(|account| {
+                        pool_account_quota_cooldown(&collection, account, now_ms)
+                            .is_some_and(|quota| quota.active(now_ms))
+                    })
+                    .map(|account| account.id.clone()),
+            );
+            let now = now.timestamp();
+            let mut summary = native_quota_summary(
                 &scope,
                 &accounts,
                 &cooling,
-                chrono::Utc::now().timestamp(),
+                now,
                 &official_plans,
-            ))
+            );
+            summary["providerQuotas"] = json!(crate::modules::codex_provider_pool_quota::scoped_rows(
+                &scope,
+                &original_accounts,
+                now,
+                crate::modules::codex_quota::relay_balance_disabled(),
+            ));
+            Ok(summary)
         }
         NativeManagementRequest::ResetAuth { account_ids }
         | NativeManagementRequest::ResetScheduler { account_ids } => {
@@ -721,6 +760,12 @@ mod native_diagnostic_tests {
                 crate::modules::codex_native_api::diagnostics::DiagnosticAttempt {
                     sequence: 1,
                     account_id: "a".into(),
+                    image_request: Some(crate::models::codex_local_access::CodexLocalAccessImageRequestDiagnostic {
+                        requested_model: None,
+                        upstream_model: "gpt-image-2.6-flare".into(),
+                        responses_model: None,
+                        upstream_status: Some(200),
+                    }),
                     upstream_identity_captured: true,
                     upstream_session_id: Some("mapped-session".into()),
                     upstream_thread_id: Some("mapped-thread".into()),
@@ -746,6 +791,10 @@ mod native_diagnostic_tests {
             .iter()
             .all(|payload| !payload.body.contains("never-persist")));
         let disabled = native_diagnostic_detail(context, false);
+        let encoded = serde_json::to_value(&disabled).unwrap();
+        assert_eq!(encoded["attempts"][0]["imageRequest"], json!({
+            "upstreamModel":"gpt-image-2.6-flare","upstreamStatus":200,
+        }));
         assert!(disabled.payloads.is_empty());
         assert_eq!(disabled.client_session_id.as_deref(), Some("raw-session"));
         assert!(disabled.client_identity_captured);

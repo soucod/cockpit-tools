@@ -30,7 +30,7 @@ const ANTIGRAVITY_LEGACY_APP_CONTENTS_MARKER: &str = "antigravity.app/contents/"
 #[cfg(target_os = "macos")]
 const ANTIGRAVITY_APP_EXEC_MARKER: &str = "antigravity ide.app/contents/macos/electron";
 #[cfg(target_os = "macos")]
-const VSCODE_APP_PATH: &str = "/Applications/Visual Studio Code.app/Contents/MacOS/Electron";
+const VSCODE_APP_PATH: &str = "/Applications/Visual Studio Code.app";
 
 #[cfg(target_os = "windows")]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -54,7 +54,7 @@ pub struct AppLaunchCandidate {
 /// Handles paths with spaces in .app bundles (e.g., "Visual Studio Code.app").
 #[cfg(target_os = "macos")]
 fn extract_macos_exe_from_cmdline(cmdline: &str) -> Option<String> {
-    let lower = cmdline.to_lowercase();
+    let lower = cmdline.to_ascii_lowercase();
     // For .app bundles: find the binary after Contents/MacOS/
     if let Some(contents_pos) = lower.find(".app/contents/macos/") {
         let after_macos = contents_pos + ".app/contents/macos/".len();
@@ -65,6 +65,28 @@ fn extract_macos_exe_from_cmdline(cmdline: &str) -> Option<String> {
     }
     // For non-.app executables: first whitespace-delimited token
     cmdline.split_whitespace().next().map(|s| s.to_string())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_profiles_from_argv(args: &[std::ffi::OsString]) -> impl Iterator<Item = &str> {
+    args.iter()
+        .enumerate()
+        .skip(1)
+        .take_while(|(_, arg)| *arg != "--")
+        .filter_map(|(index, arg)| {
+            let arg = arg.to_str()?;
+            if arg == "--user-data-dir" {
+                return args.get(index + 1)?.to_str().filter(|path| !path.starts_with("--"));
+            }
+            arg.strip_prefix("--user-data-dir=")
+        })
+        .filter(|path| !path.trim().is_empty())
+}
+
+#[cfg(target_os = "macos")]
+fn owned_macos_process_command(line: &str, owner: u32) -> Option<&str> {
+    let (uid, tail) = line.trim().split_once(char::is_whitespace)?;
+    (uid.parse::<u32>().ok()? == owner).then(|| tail.trim_start())
 }
 
 fn strict_process_detect_enabled() -> bool {
@@ -195,7 +217,15 @@ fn format_command_preview(command: &Command) -> String {
     let program = quote_command_part(command.get_program().to_string_lossy().as_ref());
     let args = command
         .get_args()
-        .map(|arg| quote_command_part(arg.to_string_lossy().as_ref()))
+        .map(|arg| {
+            let arg = arg.to_string_lossy();
+            if let Some((key, _)) = arg.split_once('=') {
+                if key.eq_ignore_ascii_case("NO_PROXY") || key == "--proxy-bypass-list" {
+                    return format!("{key}=<redacted>");
+                }
+            }
+            quote_command_part(&arg)
+        })
         .collect::<Vec<String>>();
     let preview = if args.is_empty() {
         program
@@ -590,6 +620,10 @@ fn score_windows_candidate(
         if file_name == "electron.exe" && !has_keyword {
             return None;
         }
+        // Qoder CN 的 exe 名与全局版重合（Qoder.exe），只靠名字会把全局客户端算成 CN 候选。
+        if file_name == "qoder.exe" && !has_keyword {
+            return None;
+        }
         let mut score = if file_name == "electron.exe" { 60 } else { 100 };
         if has_keyword {
             score += 5;
@@ -597,9 +631,8 @@ fn score_windows_candidate(
         return Some(score);
     }
 
-    // The ChatGPT scanner must not accept helper executables whose paths merely
-    // contain "chatgpt" or the old "codex" GUI name.
-    if exe_names_lower.contains("chatgpt.exe") {
+    // Desktop packages also contain helpers under the same installation path.
+    if exe_names_lower.contains("chatgpt.exe") || exe_names_lower.contains("claude.exe") {
         return None;
     }
 
@@ -652,6 +685,11 @@ fn parse_windows_exec_candidates(
         let Some(path) = normalize_windows_candidate_path(line) else {
             continue;
         };
+        // CLI 运行时目录下的辅助进程同样命中 "qoder-cn" 关键字，必须先排除，
+        // 否则会被当成桌面端启动路径（resolve_qoder_cn_launch_path 走的就是这条链路）。
+        if is_qoder_cn_signature(&exe_names_lower) && is_qoder_cn_cli_runtime_path(&path) {
+            continue;
+        }
         let dedupe_key = path.to_string_lossy().to_lowercase();
         if !seen.insert(dedupe_key) {
             continue;
@@ -819,12 +857,32 @@ fn windows_app_launch_signature(app: &str) -> Option<WindowsAppLaunchSignature> 
         }),
         "qoder" => Some(WindowsAppLaunchSignature {
             label: "Qoder",
-            exe_names: &["Qoder.exe"],
-            command_names: &["qoder"],
-            protocol_names: &["qoder"],
+            exe_names: &["Qoder IDE.exe", "Qoder.exe"],
+            command_names: &["qoder", "qoder-ide"],
+            protocol_names: &["qoder-ide", "qoder"],
             display_keywords: &["qoder"],
-            common_paths: &["Qoder\\Qoder.exe"],
+            common_paths: &[r"Qoder IDE\Qoder IDE.exe", r"Qoder\Qoder.exe"],
             supports_multi_instance: true,
+        }),
+        "qoder_cn" => Some(WindowsAppLaunchSignature {
+            label: "Qoder CN",
+            exe_names: &[
+                "Qoder CN.exe",
+                "Qoder.exe",
+                "Qoder Launcher.exe",
+                "QoderLauncher.exe",
+                "Electron.exe",
+            ],
+            command_names: &["qoder-cn"],
+            protocol_names: &["qoder-cn"],
+            display_keywords: &["qoder cn", "qoder-cn", "qodercn"],
+            common_paths: &[
+                r"Qoder CN\Qoder CN.exe",
+                r"Qoder CN\Qoder.exe",
+                r"Qoder CN\Qoder Launcher.exe",
+                r"QoderCN\Qoder CN.exe",
+            ],
+            supports_multi_instance: false,
         }),
         "zcode" => Some(WindowsAppLaunchSignature {
             label: "ZCode",
@@ -833,6 +891,18 @@ fn windows_app_launch_signature(app: &str) -> Option<WindowsAppLaunchSignature> 
             protocol_names: &["zcode"],
             display_keywords: &["zcode", "z.ai"],
             common_paths: &["ZCode\\ZCode.exe"],
+            supports_multi_instance: true,
+        }),
+        "t3code" => Some(WindowsAppLaunchSignature {
+            label: "T3 Code",
+            exe_names: &["T3 Code (Beta).exe", "T3 Code.exe", "T3 Code (Nightly).exe", "t3code.exe"],
+            command_names: &["t3code", "t3"],
+            protocol_names: &["t3code", "t3"],
+            display_keywords: &["t3 code", "t3code"],
+            common_paths: &[
+                "T3 Code (Beta)\\T3 Code (Beta).exe",
+                "T3 Code\\T3 Code.exe",
+            ],
             supports_multi_instance: true,
         }),
         "trae" => Some(WindowsAppLaunchSignature {
@@ -845,7 +915,7 @@ fn windows_app_launch_signature(app: &str) -> Option<WindowsAppLaunchSignature> 
             supports_multi_instance: true,
         }),
         "trae_solo" => Some(WindowsAppLaunchSignature {
-            label: "TRAE SOLO",
+            label: "TraeWork",
             exe_names: &["TRAE SOLO.exe", "Trae.exe", "Electron.exe"],
             command_names: &["trae-solo", "solo"],
             protocol_names: &["solo"],
@@ -871,7 +941,7 @@ fn windows_app_launch_signature(app: &str) -> Option<WindowsAppLaunchSignature> 
             supports_multi_instance: true,
         }),
         "trae_solo_cn" => Some(WindowsAppLaunchSignature {
-            label: "TRAE SOLO CN",
+            label: "TraeWork CN",
             exe_names: &["TRAE SOLO CN.exe", "Trae.exe", "Electron.exe"],
             command_names: &["trae-solo-cn", "solo-cn"],
             protocol_names: &["solo-cn"],
@@ -883,6 +953,15 @@ fn windows_app_launch_signature(app: &str) -> Option<WindowsAppLaunchSignature> 
             ],
             supports_multi_instance: true,
         }),
+        "workbuddy_ai" => Some(WindowsAppLaunchSignature {
+            exe_names: &["WorkBuddyAI.exe"],
+            command_names: &["workbuddyai"],
+            protocol_names: &[],
+            display_keywords: &["workbuddy ai"],
+            label: "WorkBuddy AI",
+            common_paths: &["WorkBuddy AI\\WorkBuddyAI.exe", "workbuddy-ai\\WorkBuddyAI.exe"],
+            supports_multi_instance: true,
+        }),
         "workbuddy" => Some(WindowsAppLaunchSignature {
             label: "WorkBuddy",
             exe_names: &["WorkBuddy.exe"],
@@ -890,6 +969,15 @@ fn windows_app_launch_signature(app: &str) -> Option<WindowsAppLaunchSignature> 
             protocol_names: &["workbuddy"],
             display_keywords: &["workbuddy"],
             common_paths: &["WorkBuddy\\WorkBuddy.exe"],
+            supports_multi_instance: true,
+        }),
+        "minimaxcode" | "minimax_code" => Some(WindowsAppLaunchSignature {
+            label: "MiniMax Code",
+            exe_names: &["MiniMax Code.exe"],
+            command_names: &["minimax code", "minimaxcode"],
+            protocol_names: &["minimax"],
+            display_keywords: &["minimax code", "minimax"],
+            common_paths: &["MiniMax Code\\MiniMax Code.exe"],
             supports_multi_instance: true,
         }),
         "zed" => Some(WindowsAppLaunchSignature {
@@ -1091,12 +1179,37 @@ fn windows_trae_candidate_matches_platform(
 }
 
 #[cfg(target_os = "windows")]
+fn is_qoder_cn_cli_runtime_path(path: &std::path::Path) -> bool {
+    // ~/.qoder-cn 是 Qoder CN CLI 的数据目录，其 .bin 下会有 runtime-info.exe 等辅助进程，
+    // 它们同样命中 "qoder-cn" 关键字，但绝不能作为桌面端启动路径。
+    let normalized = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    normalized.contains("\\.qoder-cn\\")
+}
+
+/// 只有 Qoder CN 的签名表里才有 `Qoder CN.exe`。
+/// exe 安装目录扫描（签名探测 / 设置页候选列表）拿不到 app key，用签名反推即可。
+#[cfg(target_os = "windows")]
+fn is_qoder_cn_signature(exe_names_lower: &HashSet<String>) -> bool {
+    exe_names_lower.contains("qoder cn.exe")
+}
+
+#[cfg(target_os = "windows")]
 fn running_app_candidate_matches(
     app: &str,
     path: &std::path::Path,
     signature: WindowsAppLaunchSignature,
 ) -> bool {
     if app == "codex" && is_codex_embedded_backend_executable(path) {
+        return false;
+    }
+    if app == "qoder_cn" && is_qoder_cn_cli_runtime_path(path) {
+        return false;
+    }
+
+    if app == "workbuddy" && is_workbuddy_node_runtime(path) {
         return false;
     }
 
@@ -1119,6 +1232,7 @@ fn running_app_candidate_matches(
         .filter(|value| !value.is_empty())
         .collect::<Vec<String>>();
     score_windows_candidate(path, &exe_names_lower, &keywords_lower).is_some()
+        && (app != "workbuddy" || !workbuddy_install_is_international(path))
 }
 
 #[cfg(target_os = "windows")]
@@ -1162,8 +1276,29 @@ fn scan_windows_app_launch_targets(
         );
     }
 
+    if app == "claude" {
+        let remaining = Duration::from_millis(1500).saturating_sub(started_at.elapsed());
+        if !remaining.is_zero() {
+            let mut registered = Vec::new();
+            crate::modules::claude_instance::scan_windows_start_apps_for_claude(
+                &mut registered,
+                &mut seen,
+                remaining,
+            );
+            candidates.extend(registered.into_iter().map(|candidate| AppLaunchCandidate {
+                target_type: candidate.target_type,
+                label: candidate.label,
+                target: candidate.target,
+                source: candidate.source,
+                supports_multi_instance: candidate.supports_multi_instance,
+            }));
+        }
+    }
+
     candidates.sort_by_key(|candidate| {
-        let codex_priority = if app == "codex" {
+        let priority = if candidate.target_type == "windows_app" {
+            0
+        } else if app == "codex" {
             let file_name = std::path::Path::new(&candidate.target)
                 .file_name()
                 .and_then(|value| value.to_str())
@@ -1174,9 +1309,9 @@ fn scan_windows_app_launch_targets(
                 1
             }
         } else {
-            0
+            1
         };
-        (codex_priority, candidate.target.to_ascii_lowercase())
+        (priority, candidate.target.to_ascii_lowercase())
     });
     crate::modules::logger::log_info(&format!(
         "[Path Detect] running app probe: app={}, candidates={}, elapsed={}ms",
@@ -1674,6 +1809,10 @@ fn sanitize_linux_gui_launch_env(cmd: &mut Command) {
 }
 
 fn managed_proxy_env_pairs() -> Vec<(&'static str, String)> {
+    managed_proxy_env_pairs_for_launch(false)
+}
+
+fn managed_proxy_env_pairs_for_launch(bypass_loopback: bool) -> Vec<(&'static str, String)> {
     let config = config::get_user_config();
     if config.global_proxy_enabled && config.global_proxy_url.trim().is_empty() {
         crate::modules::logger::log_warn("[Proxy] 全局代理已启用，但代理地址为空，跳过注入");
@@ -1694,6 +1833,7 @@ fn managed_proxy_env_pairs() -> Vec<(&'static str, String)> {
         &inherited,
         &std::env::var("no_proxy").unwrap_or_default(),
         &std::env::var("NO_PROXY").unwrap_or_default(),
+        bypass_loopback,
     )
 }
 
@@ -1704,6 +1844,7 @@ fn build_managed_proxy_env_pairs(
     inherited_proxies: &[String],
     inherited_lower: &str,
     inherited_upper: &str,
+    bypass_loopback: bool,
 ) -> Vec<(&'static str, String)> {
     let mut pairs = Vec::new();
     let proxy_url = proxy_url.trim();
@@ -1717,8 +1858,9 @@ fn build_managed_proxy_env_pairs(
             ("ALL_PROXY", proxy_url.to_string()),
         ]);
     }
-    // Do not alter direct launches with a standalone bypass list.
-    if pairs.is_empty()
+    // macOS can supply a system proxy without any proxy environment variables.
+    if !bypass_loopback
+        && pairs.is_empty()
         && !inherited_proxies
             .iter()
             .any(|value| !value.trim().is_empty())
@@ -1778,7 +1920,7 @@ fn log_managed_proxy_injection(mode: &str, cmd: &Command, pairs: &[(&'static str
         if no_proxy.is_empty() {
             "<empty>"
         } else {
-            no_proxy
+            "<configured; hosts redacted>"
         },
         keys
     ));
@@ -1792,6 +1934,39 @@ pub fn apply_managed_proxy_env_to_command(cmd: &mut Command) {
     log_managed_proxy_injection("env", cmd, &pairs);
     for (key, value) in pairs {
         cmd.env(key, value);
+    }
+}
+
+/// Antigravity 启动代理注入：账号自定义出口优先，未配置时回落全局代理。
+pub fn antigravity_launch_proxy_pairs(egress_proxy_url: Option<&str>) -> Vec<(&'static str, String)> {
+    match egress_proxy_url.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(url) => account_proxy_env_pairs(url),
+        None => managed_proxy_env_pairs(),
+    }
+}
+
+/// Direct `Command` 注入，用于 Antigravity 桌面/受管实例启动（Windows/Linux 及 macOS 直启）。
+pub fn apply_antigravity_proxy_env_to_command(cmd: &mut Command, egress_proxy_url: Option<&str>) {
+    let pairs = antigravity_launch_proxy_pairs(egress_proxy_url);
+    if pairs.is_empty() {
+        return;
+    }
+    log_managed_proxy_injection("antigravity-env", cmd, &pairs);
+    for (key, value) in pairs {
+        cmd.env(key, value);
+    }
+}
+
+/// macOS `open --env` 注入：跟随 Antigravity 出口（账号代理优先，回落全局）。
+#[cfg(target_os = "macos")]
+pub fn append_antigravity_proxy_env_to_open_args(cmd: &mut Command, egress_proxy_url: Option<&str>) {
+    let pairs = antigravity_launch_proxy_pairs(egress_proxy_url);
+    if pairs.is_empty() {
+        return;
+    }
+    log_managed_proxy_injection("antigravity-open-arg", cmd, &pairs);
+    for (key, value) in pairs {
+        cmd.arg("--env").arg(format!("{}={}", key, value));
     }
 }
 
@@ -1818,11 +1993,17 @@ fn account_proxy_env_pairs(proxy_url: &str) -> Vec<(&'static str, String)> {
 }
 
 pub fn apply_effective_proxy_env_to_command(cmd: &mut Command, launch_proxy: &CodexLaunchProxy) {
-    if matches!(launch_proxy, CodexLaunchProxy::Inherit) {
-        apply_managed_proxy_env_to_command(cmd);
-        return;
-    }
-    let pairs = launch_proxy.env_overrides();
+    if matches!(launch_proxy, CodexLaunchProxy::ClientDefaults) { return; }
+    let pairs = match launch_proxy {
+        CodexLaunchProxy::Inherit => {
+            let direct_hosts = config::get_codex_proxy_direct_hosts();
+            proxy_env_with_direct_hosts(
+                managed_proxy_env_pairs_for_launch(!direct_hosts.is_empty()),
+                &direct_hosts,
+            )
+        }
+        _ => launch_proxy.env_overrides(),
+    };
     log_managed_proxy_injection("account-env", cmd, &pairs);
     for (key, value) in pairs {
         cmd.env(key, value);
@@ -1832,6 +2013,27 @@ pub fn apply_effective_proxy_env_to_command(cmd: &mut Command, launch_proxy: &Co
 #[cfg(test)]
 mod account_egress_proxy_tests {
     use super::*;
+
+    #[test]
+    fn antigravity_launch_proxy_pairs_prefer_account_egress_and_fall_back_to_global() {
+        let pairs = antigravity_launch_proxy_pairs(Some(" socks5://127.0.0.1:19009 "));
+        for key in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
+            assert!(pairs.iter().any(|(name, value)| *name == key && value == "socks5://127.0.0.1:19009"));
+        }
+        for key in ["no_proxy", "NO_PROXY"] {
+            let value = &pairs.iter().find(|(name, _)| *name == key).expect("no_proxy injected").1;
+            assert!(value.contains("localhost") && value.contains("127.0.0.1"));
+        }
+        // 空值回落全局代理：与受管注入取同一数据源，结果一致。
+        assert_eq!(
+            antigravity_launch_proxy_pairs(None).len(),
+            managed_proxy_env_pairs().len()
+        );
+        assert_eq!(
+            antigravity_launch_proxy_pairs(Some("   ")).len(),
+            antigravity_launch_proxy_pairs(None).len()
+        );
+    }
 
     #[test]
     fn proxy_env_preserves_local_gateway_bypass() {
@@ -1864,7 +2066,7 @@ mod account_egress_proxy_tests {
             (true, "http://user:secret@127.0.0.1:7897"),
         ] {
             let mut args = vec!["--other".to_string()];
-            append_global_electron_proxy_args_from_config(&mut args, enabled, proxy);
+            append_global_electron_proxy_args_from_config(&mut args, enabled, proxy, &[]);
             assert_eq!(args, vec!["--other"]);
         }
         for (proxy, expected) in [
@@ -1872,7 +2074,7 @@ mod account_egress_proxy_tests {
             ("socks5h://127.0.0.1:7897", "socks5://127.0.0.1:7897"),
         ] {
             let mut args = vec!["--other".to_string()];
-            append_global_electron_proxy_args_from_config(&mut args, true, proxy);
+            append_global_electron_proxy_args_from_config(&mut args, true, proxy, &[]);
             assert_eq!(
                 args,
                 vec![
@@ -1918,6 +2120,7 @@ pub fn append_global_electron_proxy_args(args: &mut Vec<String>) {
         args,
         config.global_proxy_enabled,
         &config.global_proxy_url,
+        &config.codex_proxy_direct_hosts,
     );
 }
 
@@ -1925,6 +2128,7 @@ fn append_global_electron_proxy_args_from_config(
     args: &mut Vec<String>,
     enabled: bool,
     proxy_url: &str,
+    direct_hosts: &[String],
 ) {
     if !enabled || proxy_url.trim().is_empty() {
         return;
@@ -1936,18 +2140,33 @@ fn append_global_electron_proxy_args_from_config(
             return;
         }
     }
-    append_electron_proxy_args(args, proxy_url);
+    append_electron_proxy_args_with_direct_hosts(args, proxy_url, direct_hosts);
 }
 
+#[cfg(test)]
 pub fn append_electron_proxy_args(args: &mut Vec<String>, proxy_url: &str) {
+    append_electron_proxy_args_with_direct_hosts(args, proxy_url, &[]);
+}
+
+fn append_electron_proxy_args_with_direct_hosts(
+    args: &mut Vec<String>,
+    proxy_url: &str,
+    direct_hosts: &[String],
+) {
     let proxy_url = proxy_url.trim();
     if proxy_url.is_empty() {
         return;
     }
+    let extra_direct_hosts = super::codex_proxy_direct_hosts::extract_from_electron_args(args);
+    let merged_direct_hosts =
+        super::codex_proxy_direct_hosts::merge_rules(direct_hosts, &extra_direct_hosts);
     clear_electron_proxy_args(args);
     let chromium_proxy_url = proxy_url.replace("socks5h://", "socks5://");
     args.push(format!("--proxy-server={chromium_proxy_url}"));
-    args.push("--proxy-bypass-list=localhost;127.0.0.1;[::1]".to_string());
+    args.push(format!(
+        "--proxy-bypass-list={}",
+        super::codex_proxy_direct_hosts::chromium_rules(&merged_direct_hosts)
+    ));
 }
 
 fn clear_electron_proxy_args(args: &mut Vec<String>) {
@@ -1992,11 +2211,13 @@ pub fn append_managed_proxy_env_to_open_args(cmd: &mut Command) {
 
 #[cfg(target_os = "macos")]
 pub fn append_effective_proxy_env_to_open_args(cmd: &mut Command, launch_proxy: &CodexLaunchProxy) {
-    if matches!(launch_proxy, CodexLaunchProxy::Inherit) {
-        append_managed_proxy_env_to_open_args(cmd);
-        return;
-    }
-    let pairs = launch_proxy.env_overrides();
+    let pairs = match launch_proxy {
+        CodexLaunchProxy::Inherit => proxy_env_with_direct_hosts(
+            managed_proxy_env_pairs_for_launch(true),
+            &config::get_codex_proxy_direct_hosts(),
+        ),
+        _ => launch_proxy.env_overrides(),
+    };
     log_managed_proxy_injection("account-open-arg", cmd, &pairs);
     for (key, value) in pairs {
         cmd.arg("--env").arg(format!("{}={}", key, value));
@@ -2014,23 +2235,46 @@ pub fn append_effective_proxy_env_to_open_args(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn spawn_detached_unix(cmd: &mut Command) -> Result<Child, String> {
+fn spawn_detached_unix(cmd: &mut Command) -> Result<u32, String> {
     use std::os::unix::process::CommandExt;
-    if !should_detach_child() {
-        return spawn_command_with_trace(cmd).map_err(|e| format!("启动失败: {}", e));
+    if should_detach_child() {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
+    spawn_command_with_trace(cmd)
+        .map(background_child_pid)
+        .map_err(|e| format!("启动失败: {}", e))
+}
+
+pub(crate) fn background_child_pid(child: Child) -> u32 {
+    let pid = child.id();
+    // Unix keeps an exited child in the process table until its parent waits.
+    #[cfg(unix)]
+    if let Err(error) = std::thread::Builder::new()
+        .name("cockpit-child-wait".into())
+        .spawn(move || {
+            let mut child = child;
+            if let Err(error) = child.wait() {
+                crate::modules::logger::log_warn(&format!(
+                    "[Process] 回收已启动的子进程失败 pid={pid}: {error}"
+                ));
             }
-            Ok(())
-        });
+        })
+    {
+        crate::modules::logger::log_warn(&format!(
+            "[Process] 无法启动子进程回收线程 pid={pid}: {error}"
+        ));
     }
-    spawn_command_with_trace(cmd).map_err(|e| format!("启动失败: {}", e))
+    pid
 }
 
 /// Strip Windows extended-length path prefixes (`\\?\` / `\\?\UNC\`) for user-facing paths.
@@ -2125,6 +2369,7 @@ fn update_app_path_in_config(app: &str, path: &Path, expected_current: &str) {
     let _ = config::patch_user_config(|current| {
         let configured_path = match app {
             "antigravity" => &mut current.antigravity_app_path,
+            "antigravity_legacy" => &mut current.antigravity_legacy_app_path,
             "codex" => &mut current.codex_app_path,
             "zed" => &mut current.zed_app_path,
             "vscode" => &mut current.vscode_app_path,
@@ -2132,12 +2377,15 @@ fn update_app_path_in_config(app: &str, path: &Path, expected_current: &str) {
             "codebuddy" => &mut current.codebuddy_app_path,
             "codebuddy_cn" => &mut current.codebuddy_cn_app_path,
             "qoder" => &mut current.qoder_app_path,
+            "qoder_cn" => &mut current.qoder_cn_app_path,
             "zcode" => &mut current.zcode_app_path,
+            "t3code" => &mut current.t3code_app_path,
             "trae" => &mut current.trae_app_path,
             "trae_solo" => &mut current.trae_solo_app_path,
             "trae_cn" => &mut current.trae_cn_app_path,
             "trae_solo_cn" => &mut current.trae_solo_cn_app_path,
             "workbuddy" => &mut current.workbuddy_app_path,
+            "minimaxcode" | "minimax_code" => &mut current.minimax_code_app_path,
             _ => return Ok(()),
         };
         if app_path_matches_snapshot(configured_path, expected_current)
@@ -2147,4 +2395,31 @@ fn update_app_path_in_config(app: &str, path: &Path, expected_current: &str) {
         }
         Ok(())
     });
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_launch_candidate_tests {
+    use super::*;
+
+    fn qoder_cn_signature() -> WindowsAppLaunchSignature {
+        windows_app_launch_signature("qoder_cn").expect("qoder_cn signature")
+    }
+
+    #[test]
+    fn qoder_cn_cli_runtime_helper_is_not_a_launch_candidate() {
+        let signature = qoder_cn_signature();
+        let helper = std::path::Path::new(
+            r"C:\Users\coder\.qoder-cn\.bin\umid-win32-x64-48d1294f147c9d89\runtime-info.exe",
+        );
+        assert!(!running_app_candidate_matches("qoder_cn", helper, signature));
+    }
+
+    #[test]
+    fn qoder_cn_versioned_desktop_exe_is_a_launch_candidate() {
+        let signature = qoder_cn_signature();
+        let desktop = std::path::Path::new(
+            r"C:\Users\coder\AppData\Local\Programs\Qoder CN\.qoder-versions\0.5.12\Qoder CN.exe",
+        );
+        assert!(running_app_candidate_matches("qoder_cn", desktop, signature));
+    }
 }

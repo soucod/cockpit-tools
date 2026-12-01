@@ -24,6 +24,7 @@ const MAX_PROBES_PER_TICK: usize = 8;
 static STARTED: AtomicBool = AtomicBool::new(false);
 static DISCOVERY_RUNNING: AtomicBool = AtomicBool::new(false);
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static COMMITTED_QUOTA_CHECK: tokio::sync::Notify = tokio::sync::Notify::const_new();
 // Store timing only, never credentials, transcript text or full quota responses.
 static OBSERVED: LazyLock<Mutex<HashMap<String, (Instant, Duration)>>> =
     LazyLock::new(Default::default);
@@ -380,6 +381,13 @@ impl Drop for DiscoveryFlight {
 }
 
 async fn discover() -> Result<Discovery, String> {
+    // Platform Layout "disabled" is documented to stop background automatic
+    // activity (token keep-alive, account scans, and similar). Quota discovery
+    // must not call list_accounts() while Codex is disabled, or an empty store
+    // re-enters index repair on every DISCOVERY_INTERVAL tick.
+    if !crate::modules::tray_layout::is_platform_enabled("codex") {
+        return Ok(Discovery::default());
+    }
     if DISCOVERY_RUNNING.swap(true, Ordering::AcqRel) {
         return Err("CODEX_QUOTA_DISCOVERY_BUSY".into());
     }
@@ -420,27 +428,52 @@ async fn discover() -> Result<Discovery, String> {
         .map_err(|e| e.to_string())?
 }
 
+fn finish_active_refresh(
+    account_id: &str,
+    state: Option<&mut RefreshState>,
+    result: Result<CodexQuota, String>,
+) {
+    let failures = state.map_or(1, |state| {
+        state.finish(Instant::now(), &result);
+        state.failures
+    });
+    if let Err(error) = result {
+        logger::log_warn(&format!(
+            "[Codex Quota Sync] refresh deferred/failed: account_id={account_id}, retry_in={}s",
+            failure_backoff(failures, &error).as_secs()
+        ));
+    }
+}
+
 pub(crate) fn ensure_started() {
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
+    // Quotas can be refreshed by another scheduler while runtime discovery
+    // has no eligible profile. A committed quota wakes this independent task.
+    tauri::async_runtime::spawn(async {
+        loop {
+            COMMITTED_QUOTA_CHECK.notified().await;
+            let settings = config::get_user_config();
+            if settings.codex_auto_switch_enabled || settings.codex_quota_alert_enabled {
+                if let Some(app) = crate::get_app_handle() {
+                    crate::commands::codex::run_codex_post_refresh_checks(app).await;
+                }
+            }
+        }
+    });
     tauri::async_runtime::spawn(async {
         let mut discovery = Discovery::default();
         let mut states: HashMap<String, RefreshState> = HashMap::new();
         let mut discovery_due = Instant::now();
-        let mut jobs = tokio::task::JoinSet::new();
+        let mut jobs = tokio::task::JoinSet::<(String, Result<CodexQuota, String>)>::new();
         let mut tick = tokio::time::interval(ACTIVITY_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 Some(completed) = jobs.join_next(), if !jobs.is_empty() => {
                     if let Ok((id, result)) = completed {
-                        if let Some(state) = states.get_mut(&id) { state.finish(Instant::now(), &result); }
-                        if let Err(error) = result {
-                            // Error details stay in the existing quota refresh diagnostics.
-                            logger::log_warn(&format!("[Codex Quota Sync] refresh deferred/failed: account_id={id}, retry_in={}s",
-                                failure_backoff(states.get(&id).map_or(1, |s| s.failures), &error).as_secs()));
-                        }
+                        finish_active_refresh(&id, states.get_mut(&id), result);
                     }
                 }
                 _ = tick.tick() => {

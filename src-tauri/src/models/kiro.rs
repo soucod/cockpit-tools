@@ -67,6 +67,9 @@ pub struct KiroAccount {
 
     pub created_at: i64,
     pub last_used: i64,
+    /// Last successful credential switch; absent for historical/imported accounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_switched_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +94,8 @@ pub struct KiroAccountIndex {
     pub identity_maintenance_version: u32,
     pub version: String,
     pub accounts: Vec<KiroAccountSummary>,
+    #[serde(skip)]
+    pub(crate) storage_revision: crate::modules::provider_account_index::Revision,
 }
 
 impl KiroAccountIndex {
@@ -100,6 +105,7 @@ impl KiroAccountIndex {
             identity_maintenance_version: 0,
             version: "1.0".to_string(),
             accounts: Vec::new(),
+            storage_revision: Default::default(),
         }
     }
 }

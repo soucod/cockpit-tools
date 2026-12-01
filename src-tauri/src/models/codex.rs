@@ -48,6 +48,9 @@ pub struct CodexExperimentalModelDefinition {
     /// None preserves the official catalog default; explicit values must be supported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_reasoning_effort: Option<String>,
+    /// Request effort used when the client selects Ultra. None inherits the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ultra_reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -212,6 +215,8 @@ pub struct CodexAccount {
     /// Last applied Grok default catalog revision; prevents restoring user-deleted models.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grok_model_catalog_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_go_model_catalog_version: Option<u32>,
     /// 供应商目录里按模型覆盖的 `context_window`。未填写时走官方值或全局兜底。
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub api_model_context_windows: HashMap<String, i64>,
@@ -251,6 +256,12 @@ pub struct CodexAccount {
     pub bound_oauth_account_id: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub bound_oauth_use_local_gateway: bool,
+    /// 外部供应商凭据引用：只保存来源账号 ID，不保存来源账号密钥。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_credential_ref: Option<String>,
+    /// 外部供应商适配器类型，例如 `zcode_api_key`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_credential_kind: Option<String>,
     /// 上游凭据来自 Grok 平台账号（OAuth）的供应商账号。
     ///
     /// 该账号自身不带上游 API Key：本地网关会把绑定的 Grok 平台账号的 OAuth
@@ -290,6 +301,9 @@ pub struct CodexAccount {
     /// Explicit opt-out: bypass account/shared proxies without changing other accounts.
     #[serde(default)]
     pub egress_proxy_disabled: bool,
+    /// Preserve client .env/system settings, ignoring Cockpit account/shared exits.
+    #[serde(default)]
+    pub egress_proxy_client_defaults: bool,
     /// Codex OAuth 设备指纹收敛模式。未设置时按 `off` 处理。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     // Legacy import/export metadata only; never projected into runtime credentials.
@@ -368,6 +382,9 @@ pub struct CodexAccount {
     pub tags: Option<Vec<String>>,
     pub created_at: i64,
     pub last_used: i64,
+    /// Last successful credential switch; absent for historical/imported accounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_switched_at: Option<i64>,
 }
 
 /// Codex Token 数据
@@ -527,6 +544,8 @@ pub struct CodexAccountIndex {
     pub detail_schema_version: u32,
     pub accounts: Vec<CodexAccountSummary>,
     pub current_account_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) storage_revision: Option<u64>,
 }
 
 /// 账号摘要信息
@@ -548,6 +567,7 @@ impl CodexAccountIndex {
             detail_schema_version: 2,
             accounts: Vec::new(),
             current_account_id: None,
+            storage_revision: None,
         }
     }
 }
@@ -654,6 +674,7 @@ impl CodexAccount {
     pub fn new(id: String, email: String, tokens: CodexTokens) -> Self {
         let now = chrono::Utc::now().timestamp();
         Self {
+        last_switched_at: None,
             id,
             email,
             auth_mode: CodexAuthMode::OAuth,
@@ -664,6 +685,7 @@ impl CodexAccount {
             api_provider_name: None,
             api_model_catalog: Vec::new(),
             grok_model_catalog_version: None,
+            opencode_go_model_catalog_version: None,
             api_model_context_windows: HashMap::new(),
             api_model_mappings: Vec::new(),
             api_sync_model_catalog_to_codex: false,
@@ -679,6 +701,8 @@ impl CodexAccount {
             api_image_generation_account_models: HashMap::new(),
             bound_oauth_account_id: None,
             bound_oauth_use_local_gateway: false,
+            api_credential_ref: None,
+            api_credential_kind: None,
             upstream_grok_account_id: None,
             api_service_source_account_id: None,
             official_registration_id: None,
@@ -694,6 +718,7 @@ impl CodexAccount {
             account_note: None,
             egress_proxy_url: None,
             egress_proxy_disabled: false,
+            egress_proxy_client_defaults: false,
             codex_fingerprint_mode: None,
             codex_cli_only: false,
             codex_cli_only_allow_app_server: false,

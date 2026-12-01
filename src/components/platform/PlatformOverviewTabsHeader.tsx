@@ -1,6 +1,7 @@
 import { ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Clock3, FolderOpen, Github, Globe2, Layers, MoreHorizontal, PanelTop, Server } from 'lucide-react';
+import { Clock3, FolderOpen, Globe2, Layers, MoreHorizontal, PanelTop, Server } from 'lucide-react';
+import { CopilotIcon } from '../icons/CopilotIcon';
 import { CodexIcon } from '../icons/CodexIcon';
 import { ClaudeIcon } from '../icons/ClaudeIcon';
 import { WindsurfIcon } from '../icons/WindsurfIcon';
@@ -11,8 +12,10 @@ import { CodebuddyIcon } from '../icons/CodebuddyIcon';
 import { QoderIcon } from '../icons/QoderIcon';
 import { TraeCnIcon, TraeIcon, TraeSoloCnIcon, TraeSoloIcon } from '../icons/TraeIcon';
 import { WorkbuddyIcon } from '../icons/WorkbuddyIcon';
+import { MinimaxCodeIcon } from '../icons/MinimaxCodeIcon';
 import { ZedIcon } from '../icons/ZedIcon';
 import { ZcodeIcon } from '../icons/ZcodeIcon';
+import { T3CodeIcon } from '../icons/T3CodeIcon';
 import { ManualHelpIconButton } from '../ManualHelpIconButton';
 import { PlatformId } from '../../types/platform';
 import {
@@ -31,6 +34,7 @@ export type PlatformOverviewTab =
   | 'sessions'
   | 'providers'
   | 'proxy'
+  | 'quota-history'
   | 'top-layout';
 export type PlatformOverviewHeaderId =
   | 'codex'
@@ -44,12 +48,16 @@ export type PlatformOverviewHeaderId =
   | 'codebuddy'
   | 'codebuddy_cn'
   | 'qoder'
+  | 'qoder_cn'
   | 'zcode'
+  | 't3code'
   | 'trae'
   | 'trae_solo'
   | 'trae_cn'
   | 'trae_solo_cn'
-  | 'workbuddy';
+  | 'workbuddy'
+  | 'workbuddy_ai'
+  | 'minimaxcode';
 
 interface PlatformOverviewTabsHeaderProps<T extends string> {
   platform: PlatformOverviewHeaderId;
@@ -86,7 +94,7 @@ const CONFIGS: Record<PlatformOverviewHeaderId, PlatformOverviewConfig> = {
   },
   'github-copilot': {
     platformLabel: 'GitHub Copilot',
-    overviewIcon: <Github className="tab-icon" />,
+    overviewIcon: <CopilotIcon className="tab-icon" size={16} />,
   },
   windsurf: {
     platformLabel: 'Devin',
@@ -116,16 +124,24 @@ const CONFIGS: Record<PlatformOverviewHeaderId, PlatformOverviewConfig> = {
     platformLabel: 'Qoder',
     overviewIcon: <QoderIcon className="tab-icon" />,
   },
+  qoder_cn: {
+    platformLabel: 'Qoder CN',
+    overviewIcon: <QoderIcon className="tab-icon" region="cn" />,
+  },
   zcode: {
     platformLabel: 'ZCode',
     overviewIcon: <ZcodeIcon className="tab-icon" />,
+  },
+  t3code: {
+    platformLabel: 'T3 Code',
+    overviewIcon: <T3CodeIcon className="tab-icon" />,
   },
   trae: {
     platformLabel: 'Trae',
     overviewIcon: <TraeIcon className="tab-icon" />,
   },
   trae_solo: {
-    platformLabel: 'TRAE SOLO',
+    platformLabel: 'TraeWork',
     overviewIcon: <TraeSoloIcon className="tab-icon" />,
   },
   trae_cn: {
@@ -133,12 +149,20 @@ const CONFIGS: Record<PlatformOverviewHeaderId, PlatformOverviewConfig> = {
     overviewIcon: <TraeCnIcon className="tab-icon" />,
   },
   trae_solo_cn: {
-    platformLabel: 'TRAE SOLO CN',
+    platformLabel: 'TraeWork CN',
     overviewIcon: <TraeSoloCnIcon className="tab-icon" />,
   },
   workbuddy: {
     platformLabel: 'WorkBuddy',
     overviewIcon: <WorkbuddyIcon className="tab-icon" />,
+  },
+  workbuddy_ai: {
+    platformLabel: 'WorkBuddy AI',
+    overviewIcon: <WorkbuddyIcon className="tab-icon" />,
+  },
+  minimaxcode: {
+    platformLabel: 'MiniMax Code',
+    overviewIcon: <MinimaxCodeIcon className="tab-icon" />,
   },
 };
 

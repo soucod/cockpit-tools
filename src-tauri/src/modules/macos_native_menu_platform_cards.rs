@@ -672,6 +672,7 @@
     ) -> (Vec<AccountCard>, Option<String>, Option<String>) {
         match platform {
             PlatformId::Antigravity => build_antigravity_cards(lang),
+            PlatformId::T3Code => build_t3code_cards(lang),
             PlatformId::Codex => build_codex_cards(lang),
             PlatformId::Claude => build_claude_cards(lang, true),
             PlatformId::GitHubCopilot => build_ghcp_cards(lang),
@@ -680,6 +681,7 @@
             PlatformId::Cursor => build_cursor_cards(lang),
             PlatformId::Grok => build_grok_cards(lang),
             PlatformId::Qoder => build_qoder_cards(lang),
+            PlatformId::QoderCn => build_qoder_cn_cards(lang),
             PlatformId::Zcode => build_zcode_cards(lang),
             PlatformId::Trae
             | PlatformId::TraeSolo
@@ -688,12 +690,15 @@
             PlatformId::Codebuddy => build_codebuddy_cards(lang),
             PlatformId::CodebuddyCn => build_codebuddy_cn_cards(lang),
             PlatformId::Workbuddy => build_workbuddy_cards(lang),
+            PlatformId::MinimaxCode => build_minimax_code_cards(lang),
             PlatformId::Zed => build_zed_cards(lang),
         }
     }
 
     fn build_antigravity_cards(lang: &str) -> (Vec<AccountCard>, Option<String>, Option<String>) {
         let accounts = modules::account::list_accounts().unwrap_or_default();
+        let config = modules::config::get_user_config();
+        let metric = config.menu_bar_antigravity_metric.trim();
         let current_id = modules::account::get_current_account()
             .ok()
             .flatten()
@@ -711,7 +716,12 @@
             .into_iter()
             .map(|account| {
                 let quota = account.quota.as_ref();
-                let quota_rows = build_antigravity_quota_rows(lang, quota);
+                let quota_rows = build_antigravity_quota_rows(lang, quota, metric);
+                let remaining_percent = if metric.is_empty() {
+                    min_quota_progress(&quota_rows, true)
+                } else {
+                    quota.and_then(|quota| selected_antigravity_menu_percentage(quota, metric))
+                };
                 AccountCard {
                     id: account.id,
                     title: account.email,
@@ -721,7 +731,7 @@
                         account.last_used,
                         account.created_at,
                     ),
-                    remaining_percent: min_quota_progress(&quota_rows, true),
+                    remaining_percent,
                     quota_rows,
                 }
             })
@@ -1446,14 +1456,27 @@
             .map(|account| {
                 let usage = read_cursor_tray_usage(&account);
                 let mut rows = Vec::new();
+                let total_label = if usage.weekly {
+                    translate_or(lang, "cursor.quota.weeklyUsage", "Weekly usage", &[])
+                } else {
+                    "Total Usage".to_string()
+                };
                 if let Some(percentage) = usage.total_used_percent {
                     rows.push(make_progress_row(
-                        "Total Usage".to_string(),
+                        total_label,
                         format!("{percentage}%"),
                         percentage,
                         format_reset_subtext(lang, usage.reset_ts),
                         cursor_usage_tone(percentage),
                     ));
+                } else if usage.weekly {
+                    rows.push(QuotaRow {
+                        label: total_label,
+                        value: "—".to_string(),
+                        progress: None,
+                        progress_tone: None,
+                        subtext: format_reset_subtext(lang, usage.reset_ts),
+                    });
                 }
                 if let Some(percentage) = usage.auto_used_percent {
                     rows.push(make_progress_row(
@@ -1493,6 +1516,15 @@
                         subtext: None,
                     });
                 }
+                if let Some(cents) = usage.paid_monthly_cents {
+                    rows.push(QuotaRow {
+                        label: translate_or(lang, "cursor.quota.additionalMonthlyUsed", "Additional usage this month", &[]),
+                        value: format!("${:.2}", cents as f64 / 100.0),
+                        progress: None,
+                        progress_tone: None,
+                        subtext: None,
+                    });
+                }
                 let account_id = account.id.clone();
                 let remaining_percent = min_quota_progress(&rows, false);
                 AccountCard {
@@ -1502,7 +1534,11 @@
                     } else {
                         account.email
                     },
-                    plan: account.membership_type,
+                    plan: account.membership_type.map(|plan| match plan.trim().to_ascii_lowercase().as_str() {
+                        "unified_ultra" => "Ultra".to_string(),
+                        "super" => "Super".to_string(),
+                        _ => plan,
+                    }),
                     updated_at: display_updated_at(
                         account.usage_updated_at,
                         account.last_used,
@@ -1657,9 +1693,23 @@
         (cards, current_id, recommended)
     }
 
+    fn build_qoder_cn_cards(lang: &str) -> (Vec<AccountCard>, Option<String>, Option<String>) {
+        let accounts = modules::qoder_native::list_accounts();
+        let current_id = modules::qoder_native::resolve_current_account_id(&accounts);
+        build_qoder_cards_for(lang, accounts, current_id)
+    }
+
     fn build_qoder_cards(lang: &str) -> (Vec<AccountCard>, Option<String>, Option<String>) {
-        let mut accounts = modules::qoder_account::list_accounts();
+        let accounts = modules::qoder_account::list_accounts();
         let current_id = modules::qoder_account::resolve_current_account_id(&accounts);
+        build_qoder_cards_for(lang, accounts, current_id)
+    }
+
+    fn build_qoder_cards_for(
+        lang: &str,
+        mut accounts: Vec<crate::models::qoder::QoderAccount>,
+        current_id: Option<String>,
+    ) -> (Vec<AccountCard>, Option<String>, Option<String>) {
         accounts
             .sort_by_key(|account| std::cmp::Reverse(account.last_used.max(account.created_at)));
         let cards = accounts
@@ -2171,6 +2221,103 @@
         (cards, current_id, None)
     }
 
+    fn resolve_minimax_code_plan_badge(
+        account: &crate::models::minimax_code::MinimaxCodeAccount,
+    ) -> String {
+        account
+            .plan_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_ascii_uppercase())
+            .unwrap_or_else(|| "FREE".to_string())
+    }
+
+    fn resolve_minimax_code_resource_label(lang: &str, resource: &ResourceQuotaEntry) -> String {
+        resource.package_name.clone().unwrap_or_else(|| {
+            translate_or(
+                lang,
+                "minimaxCode.quotaQuery.packageUnknown",
+                "套餐信息未知",
+                &[],
+            )
+        })
+    }
+
+    /// MiniMax Code account cards for the macOS native menu.
+    ///
+    /// Known limitation: MiniMax stores the raw `credit/details` body on
+    /// `quota_raw` (`{ code, msg, data: { details: [...] } }`), while
+    /// `build_resource_quota_model` expects the shared CodeBuddy
+    /// `Response.Data.Accounts` envelope. As a result `quota_rows` is empty here
+    /// and the card renders the account title + plan badge only. The frontend
+    /// renders MiniMax quota correctly by wrapping the body via
+    /// `getMiniMaxCodeQuotaGroups`; normalizing it on the backend would require
+    /// mapping `credit_type`/`granted_amount`/`consumed_amount`/`remaining_amount`
+    /// onto the shared resource shape.
+    fn build_minimax_code_cards(
+        lang: &str,
+    ) -> (Vec<AccountCard>, Option<String>, Option<String>) {
+        let mut accounts = modules::minimax_code_account::list_accounts();
+        let current_id = modules::minimax_code_account::resolve_current_account_id(&accounts);
+        accounts
+            .sort_by_key(|account| std::cmp::Reverse(account.last_used.max(account.created_at)));
+        let cards = accounts
+            .into_iter()
+            .map(|account| {
+                let model = build_resource_quota_model(account.quota_raw.as_ref(), None);
+                let mut resources = model.resources.clone();
+                if model.extra.total > 0.0 || model.extra.remain > 0.0 || model.extra.used > 0.0 {
+                    resources.push(model.extra);
+                }
+                let rows: Vec<QuotaRow> = resources
+                    .into_iter()
+                    .filter(|resource| resource.total > 0.0 || resource.remain > 0.0)
+                    .map(|resource| {
+                        let used = format_quota_number(resource.used);
+                        let total = format_quota_number(resource.total);
+                        make_progress_row(
+                            resolve_minimax_code_resource_label(lang, &resource),
+                            translate_or(
+                                lang,
+                                "minimaxCode.quota.usedOfTotal",
+                                "{{used}} / {{total}}",
+                                &[("used", used.as_str()), ("total", total.as_str())],
+                            ),
+                            resource.used_percent,
+                            format_resource_time_text(
+                                lang,
+                                &resource,
+                                "minimaxCode.quotaQuery.updatedAt",
+                                "minimaxCode.quotaQuery.expireAt",
+                            ),
+                            resource_remaining_tone(&resource),
+                        )
+                    })
+                    .collect();
+                let title = account
+                    .nickname
+                    .clone()
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or_else(|| account.email.clone());
+                let remaining_percent = min_quota_progress(&rows, false);
+                AccountCard {
+                    id: account.id.clone(),
+                    title,
+                    plan: Some(resolve_minimax_code_plan_badge(&account)),
+                    updated_at: display_updated_at(
+                        account.usage_updated_at,
+                        account.last_used,
+                        account.created_at,
+                    ),
+                    quota_rows: rows,
+                    remaining_percent,
+                }
+            })
+            .collect();
+        (cards, current_id, None)
+    }
+
     fn build_zed_cards(lang: &str) -> (Vec<AccountCard>, Option<String>, Option<String>) {
         let mut accounts = modules::zed_account::list_accounts();
         let current_id = modules::zed_account::resolve_current_account_id();
@@ -2264,5 +2411,201 @@
             })
             .collect();
         (cards, current_id, recommended)
+    }
+
+    fn build_t3code_cards(lang: &str) -> (Vec<AccountCard>, Option<String>, Option<String>) {
+        let summaries = modules::t3code_provider_bindings::list_default_tray_provider_summaries();
+        build_t3code_cards_from_summaries(&summaries, lang)
+    }
+
+    fn build_t3code_cards_from_summaries(
+        summaries: &[modules::t3code_provider_bindings::T3CodeTrayProviderSummary],
+        lang: &str,
+    ) -> (Vec<AccountCard>, Option<String>, Option<String>) {
+        let cards: Vec<AccountCard> = summaries
+            .iter()
+            .map(|summary| {
+                let account_label = if summary.bound_is_api_service {
+                    translate_or(lang, "common.apiBudget.gatewayName", "Codex API Service", &[])
+                } else {
+                    summary
+                        .bound_account_email
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| summary.display_name.clone())
+                };
+                let title = if account_label == summary.display_name {
+                    summary.display_name.clone()
+                } else {
+                    format!("{} · {}", summary.display_name, account_label)
+                };
+                let windows = modules::t3code_provider_bindings::resolve_t3code_summary_windows(
+                    &summary.driver,
+                    &summary.windows,
+                    summary.quota_summary_groups.as_deref(),
+                    6,
+                );
+                let mut rows = Vec::with_capacity(windows.len());
+                for window in &windows {
+                    let label = if window.id == "credits" {
+                        translate_or(lang, "accounts.credits.label", "Credits", &[])
+                    } else if summary.driver == modules::t3code_provider_bindings::DRIVER_CODEX
+                        && (window.id == "weekly" || window.label == "7d")
+                    {
+                        localize_codex_pool_window_label(lang, "Weekly")
+                    } else {
+                        window.label.clone()
+                    };
+                    let subtext = modules::t3code_provider_bindings::parse_t3code_reset_ts(
+                        window.reset_time.as_deref(),
+                    )
+                    .and_then(|ts| format_reset_subtext(lang, Some(ts)));
+                    match &window.remaining {
+                        crate::models::t3code::T3CodeQuotaRemaining::Percent {
+                            remaining_percent,
+                        } => {
+                            let pct = (*remaining_percent).clamp(0, 100);
+                            rows.push(make_progress_row(
+                                label,
+                                format!("{}%", (*remaining_percent).max(0)),
+                                pct,
+                                subtext,
+                                remaining_balance_tone(pct),
+                            ));
+                        }
+                        crate::models::t3code::T3CodeQuotaRemaining::Amount {
+                            remaining_amount,
+                        } => {
+                            rows.push(make_text_row(
+                                label,
+                                format_quota_number(*remaining_amount),
+                                subtext,
+                            ));
+                        }
+                    }
+                }
+                if rows.is_empty() {
+                    if let Some(value) = summary
+                        .provider_quota
+                        .as_ref()
+                        .and_then(|quota| quota.summary_value_text())
+                    {
+                        rows.push(make_text_row(summary.display_name.clone(), value, None));
+                    }
+                }
+                let remaining_percent = min_quota_progress(&rows, true);
+                AccountCard {
+                    id: summary.instance_id.clone(),
+                    title,
+                    plan: summary
+                        .bound_account_plan
+                        .clone()
+                        .filter(|value| !value.trim().is_empty()),
+                    updated_at: summary.bound_updated_at,
+                    quota_rows: rows,
+                    remaining_percent,
+                }
+            })
+            .collect();
+        let current_id = cards.first().map(|card| card.id.clone());
+        (cards, current_id, None)
+    }
+
+    #[cfg(test)]
+    mod t3code_card_tests {
+        use super::*;
+        use crate::models::quota::{QuotaSummaryGroup, QuotaSummaryWindow};
+        use crate::models::t3code::{T3CodeQuotaRemaining, T3CodeQuotaWindowView};
+        use crate::modules::t3code_provider_bindings::T3CodeTrayProviderSummary;
+
+        #[test]
+        fn t3code_cards_handle_empty_and_multi_provider_summaries() {
+            let (empty_cards, empty_current, empty_rec) = build_t3code_cards_from_summaries(&[], "en");
+            assert!(empty_cards.is_empty());
+            assert!(empty_current.is_none());
+            assert!(empty_rec.is_none());
+
+            let codex = T3CodeTrayProviderSummary {
+                instance_id: "codex".to_string(),
+                driver: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                bound_account_id: Some("c1".to_string()),
+                bound_account_email: Some("alice@example.com".to_string()),
+                bound_account_plan: Some("PRO".to_string()),
+                bound_is_api_service: false,
+                bound_updated_at: Some(1_700_000_000),
+                windows: vec![T3CodeQuotaWindowView {
+                    id: "weekly".to_string(),
+                    label: "7d".to_string(),
+                    remaining: T3CodeQuotaRemaining::Percent { remaining_percent: 64 },
+                    reset_time: None,
+                }],
+                quota_summary_groups: None,
+                provider_quota: None,
+            };
+            let antigravity = T3CodeTrayProviderSummary {
+                instance_id: "antigravity".to_string(),
+                driver: "antigravity".to_string(),
+                display_name: "Antigravity".to_string(),
+                bound_account_id: Some("ag1".to_string()),
+                bound_account_email: Some("bob@example.com".to_string()),
+                bound_account_plan: Some("ULTRA".to_string()),
+                bound_is_api_service: false,
+                bound_updated_at: None,
+                windows: vec![],
+                quota_summary_groups: Some(vec![QuotaSummaryGroup {
+                    id: "gemini".to_string(),
+                    name: "Gemini".to_string(),
+                    models: vec![],
+                    windows: vec![QuotaSummaryWindow {
+                        id: "g5h".to_string(),
+                        period: "5h".to_string(),
+                        percentage: 90,
+                        reset_time: String::new(),
+                        summary_exhausted: None,
+                    }],
+                }]),
+                provider_quota: None,
+            };
+            let qoder = T3CodeTrayProviderSummary {
+                instance_id: "qoder".to_string(),
+                driver: "qoder".to_string(),
+                display_name: "Qoder".to_string(),
+                bound_account_id: Some("q1".to_string()),
+                bound_account_email: Some("carol@example.com".to_string()),
+                bound_account_plan: Some("PRO".to_string()),
+                bound_is_api_service: false,
+                bound_updated_at: None,
+                windows: vec![T3CodeQuotaWindowView {
+                    id: "credits".to_string(),
+                    label: "Credits".to_string(),
+                    remaining: T3CodeQuotaRemaining::Amount { remaining_amount: 42.5 },
+                    reset_time: None,
+                }],
+                quota_summary_groups: None,
+                provider_quota: None,
+            };
+
+            let (cards, current_id, recommended_id) =
+                build_t3code_cards_from_summaries(&[codex, antigravity, qoder], "en");
+            assert_eq!(cards.len(), 3);
+            assert_eq!(current_id.as_deref(), Some("codex"));
+            assert!(recommended_id.is_none());
+
+            assert_eq!(cards[0].title, "Codex · alice@example.com");
+            assert_eq!(cards[0].plan.as_deref(), Some("PRO"));
+            assert_eq!(cards[0].remaining_percent, Some(64));
+            assert_eq!(cards[0].quota_rows[0].value, "64%");
+
+            assert_eq!(cards[1].title, "Antigravity · bob@example.com");
+            assert_eq!(cards[1].quota_rows[0].label, "Gemini 5h");
+            assert_eq!(cards[1].remaining_percent, Some(90));
+
+            assert_eq!(cards[2].title, "Qoder · carol@example.com");
+            assert_eq!(cards[2].quota_rows[0].value, "42.5");
+            assert_eq!(cards[2].quota_rows[0].progress, None);
+        }
     }
 

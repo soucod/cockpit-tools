@@ -10,6 +10,7 @@ use std::{
 
 struct FixtureHost {
     url: String,
+    oauth: bool,
     selections: Mutex<Vec<RouteRequest>>,
 }
 impl Host for FixtureHost {
@@ -46,7 +47,7 @@ impl Host for FixtureHost {
                 client: reqwest::Client::builder().no_proxy().build().unwrap(),
                 proxy_url: None,
                 proxy_route: None,
-                chatgpt: false,
+                chatgpt: self.oauth,
                 chatgpt_plan: false,
                 wire_api: WireApi::Responses,
                 compact_endpoint: None,
@@ -67,6 +68,96 @@ impl Host for FixtureHost {
 }
 
 #[tokio::test]
+async fn claude_tool_search_http_discovery_and_continuation_use_the_selected_backend() {
+    use axum::response::IntoResponse;
+
+    for oauth in [true, false] {
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let capture = seen.clone();
+        let app = Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+            let capture = capture.clone();
+            async move {
+                let turn = {
+                    let mut requests = capture.lock().unwrap();
+                    requests.push(body.clone());
+                    requests.len()
+                };
+                let item = match (turn, oauth) {
+                    (1, true) => json!({"type":"tool_search_call","id":"tsc_fixture",
+                        "call_id":"call_search","execution":"client","status":"completed",
+                        "arguments":{"query":"fetch"}}),
+                    (1, false) => json!({"type":"function_call","id":"fc_fixture",
+                        "call_id":"call_search","name":"ToolSearch","status":"completed",
+                        "arguments":"{\"query\":\"fetch\"}"}),
+                    _ => json!({"type":"message","id":"msg_fixture","role":"assistant",
+                        "status":"completed","content":[{"type":"output_text","text":"Found."}]}),
+                };
+                let response = json!({"id":format!("resp_fixture_{turn}"),"object":"response",
+                    "status":"completed","model":"model","output":[item]});
+                if body["stream"] == true {
+                    let done = json!({"type":"response.completed","response":response});
+                    ([("content-type", "text/event-stream")], format!("data: {done}\n\n")).into_response()
+                } else {
+                    Json(response).into_response()
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = Arc::new(FixtureHost {
+            url: format!("http://{}/v1", listener.local_addr().unwrap()),
+            oauth,
+            selections: Mutex::new(Vec::new()),
+        });
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = native::start("127.0.0.1:0".parse().unwrap(), host,
+            dir.path().join("identity.sqlite"), native::Options::default()).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let endpoint = format!("http://{}/v1/messages", service.addr);
+        let mut request = json!({"model":"model","max_tokens":32,
+            "messages":[{"role":"user","content":"Find a tool."}],"tools":[
+                {"name":"ToolSearch","input_schema":{"type":"object"}},
+                {"name":"mcp__fixture__fetch","defer_loading":true,"input_schema":{"type":"object"}}
+            ]});
+        async fn call(client: &reqwest::Client, endpoint: &str, request: &Value) -> Value {
+            let response = client.post(endpoint).bearer_auth("key").header("thread-id", "fixture")
+                .json(request).send().await.unwrap();
+            let status = response.status();
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(status, 200, "{body}");
+            body
+        }
+        let reply = call(&client, &endpoint, &request).await;
+        assert_eq!(reply["content"][0]["name"], "ToolSearch");
+        assert_eq!(reply["stop_reason"], "tool_use");
+        request["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":reply["content"]}),
+            json!({"role":"user","content":[{"type":"tool_result",
+                "tool_use_id":reply["content"][0]["id"],
+                "content":[{"type":"tool_reference","tool_name":"mcp__fixture__fetch"}]}]}),
+        ]);
+        let reply = call(&client, &endpoint, &request).await;
+        assert_eq!(reply["content"][0]["text"], "Found.");
+        {
+            let requests = seen.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0]["tools"][0]["type"], if oauth { "tool_search" } else { "function" });
+            let items = requests[1]["input"].as_array().unwrap();
+            let result = items.iter().find(|item| item["type"] ==
+                if oauth { "tool_search_output" } else { "function_call_output" }).unwrap();
+            if oauth {
+                assert_eq!(requests[0]["tools"], requests[1]["tools"]);
+                assert_eq!(result["tools"][0]["name"], "mcp__fixture__fetch");
+            } else {
+                assert_eq!(requests[1]["tools"][1]["name"], "mcp__fixture__fetch");
+            }
+        }
+        service.shutdown(Duration::from_secs(2)).await.unwrap();
+        task.abort();
+    }
+}
+
+#[tokio::test]
 async fn claude_signature_http_continuation_survives_restart_and_replays_for_only_original_caller()
 {
     let seen = Arc::new(Mutex::new(Vec::<(HeaderMap, Value)>::new()));
@@ -82,6 +173,9 @@ async fn claude_signature_http_continuation_survives_restart_and_replays_for_onl
                     requests.len()
                 };
                 let mut response = output();
+                response["output"].as_array_mut().unwrap().insert(1, json!({
+                    "id":"reasoning-hidden","type":"reasoning","summary":[],"encrypted_content":"hidden-cipher"
+                }));
                 // A new upstream completion has its own resource IDs. Echoing
                 // an input signature must not transfer its original provenance.
                 response["id"] = json!(format!("response-claude-{index}"));
@@ -102,6 +196,7 @@ async fn claude_signature_http_continuation_survives_restart_and_replays_for_onl
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = Arc::new(FixtureHost {
         url: format!("http://{}/v1", listener.local_addr().unwrap()),
+        oauth: false,
         selections: Mutex::new(Vec::new()),
     });
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -128,6 +223,7 @@ async fn claude_signature_http_continuation_survives_restart_and_replays_for_onl
     assert_eq!(response.status(), 200);
     let reply: Value = response.json().await.unwrap();
     assert_eq!(reply["content"][0]["signature"], "cipher-1");
+    assert_eq!(reply["content"][1], json!({"type":"redacted_thinking","data":"hidden-cipher"}));
     service.shutdown(Duration::from_secs(2)).await.unwrap();
     drop(service);
     let mut service = native::start(
@@ -158,6 +254,10 @@ async fn claude_signature_http_continuation_survives_restart_and_replays_for_onl
         "cipher-1"
     );
     assert_eq!(
+        seen.lock().unwrap()[1].1["input"][2]["encrypted_content"],
+        "hidden-cipher"
+    );
+    assert_eq!(
         host.selections.lock().unwrap()[1]
             .preferred_account_id
             .as_deref(),
@@ -181,8 +281,9 @@ async fn claude_signature_http_continuation_survives_restart_and_replays_for_onl
         let requests = seen.lock().unwrap();
         assert_eq!(requests.len(), 3);
         assert_eq!(requests[2].1["input"], requests[1].1["input"]);
-        for header in ["session-id", "thread-id"] {
-            assert_ne!(requests[2].0[header], requests[1].0[header]);
+        for (headers, _) in requests.iter() {
+            assert!(!headers.contains_key("session-id"));
+            assert_eq!(headers["thread-id"], "original-thread");
         }
     }
     assert_eq!(
@@ -196,7 +297,11 @@ async fn claude_signature_http_continuation_survives_restart_and_replays_for_onl
         Some("account-b")
     );
     let connection = rusqlite::Connection::open(&path).unwrap();
-    for (kind, value) in [("encrypted", "cipher-1"), ("response", "response-claude-1")] {
+    for (kind, value) in [
+        ("encrypted", "cipher-1"),
+        ("encrypted", "hidden-cipher"),
+        ("response", "response-claude-1"),
+    ] {
         let digest = format!("{:x}", Sha256::digest(value.as_bytes()));
         let owner: (String, String) = connection
             .query_row(

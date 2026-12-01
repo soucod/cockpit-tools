@@ -9,6 +9,7 @@ use std::path::PathBuf;
 const TRAY_LAYOUT_FILE: &str = "tray_layout.json";
 
 pub const PLATFORM_ANTIGRAVITY: &str = "antigravity";
+pub const PLATFORM_T3CODE: &str = "t3code";
 pub const PLATFORM_CODEX: &str = "codex";
 pub const PLATFORM_CLAUDE_MANAGER: &str = "claude_manager";
 pub const PLATFORM_ZED: &str = "zed";
@@ -20,17 +21,20 @@ pub const PLATFORM_GROK: &str = "grok";
 pub const PLATFORM_CODEBUDDY: &str = "codebuddy";
 pub const PLATFORM_CODEBUDDY_CN: &str = "codebuddy_cn";
 pub const PLATFORM_QODER: &str = "qoder";
+pub const PLATFORM_QODER_CN: &str = "qoder_cn";
 pub const PLATFORM_ZCODE: &str = "zcode";
 pub const PLATFORM_TRAE: &str = "trae";
 pub const PLATFORM_TRAE_SOLO: &str = "trae_solo";
 pub const PLATFORM_TRAE_CN: &str = "trae_cn";
 pub const PLATFORM_TRAE_SOLO_CN: &str = "trae_solo_cn";
 pub const PLATFORM_WORKBUDDY: &str = "workbuddy";
+pub const PLATFORM_MINIMAX_CODE: &str = "minimaxcode";
 
-pub const SUPPORTED_PLATFORM_IDS: [&str; 18] = [
+pub const SUPPORTED_PLATFORM_IDS: [&str; 21] = [
     PLATFORM_CLAUDE_MANAGER,
     PLATFORM_CODEX,
     PLATFORM_ANTIGRAVITY,
+    PLATFORM_T3CODE,
     PLATFORM_ZED,
     PLATFORM_GITHUB_COPILOT,
     PLATFORM_WINDSURF,
@@ -40,12 +44,41 @@ pub const SUPPORTED_PLATFORM_IDS: [&str; 18] = [
     PLATFORM_CODEBUDDY,
     PLATFORM_CODEBUDDY_CN,
     PLATFORM_QODER,
+    PLATFORM_QODER_CN,
     PLATFORM_ZCODE,
     PLATFORM_TRAE,
     PLATFORM_TRAE_SOLO,
     PLATFORM_TRAE_CN,
     PLATFORM_TRAE_SOLO_CN,
     PLATFORM_WORKBUDDY,
+    PLATFORM_MINIMAX_CODE,
+];
+
+const LEGACY_CORE_TRAY_PLATFORM_IDS: [&str; 4] = [
+    PLATFORM_ANTIGRAVITY,
+    PLATFORM_CODEX,
+    PLATFORM_GITHUB_COPILOT,
+    PLATFORM_WINDSURF,
+];
+
+const MIGRATED_TRAY_PLATFORM_IDS: [&str; 17] = [
+    PLATFORM_CLAUDE_MANAGER,
+    PLATFORM_T3CODE,
+    PLATFORM_ZED,
+    PLATFORM_KIRO,
+    PLATFORM_CURSOR,
+    PLATFORM_GROK,
+    PLATFORM_CODEBUDDY,
+    PLATFORM_CODEBUDDY_CN,
+    PLATFORM_QODER,
+    PLATFORM_QODER_CN,
+    PLATFORM_ZCODE,
+    PLATFORM_TRAE,
+    PLATFORM_TRAE_SOLO,
+    PLATFORM_TRAE_CN,
+    PLATFORM_TRAE_SOLO_CN,
+    PLATFORM_WORKBUDDY,
+    PLATFORM_MINIMAX_CODE,
 ];
 
 pub const SORT_MODE_AUTO: &str = "auto";
@@ -74,6 +107,11 @@ pub struct TrayLayoutConfig {
     pub ordered_entry_ids: Vec<String>,
     #[serde(default = "default_platform_groups")]
     pub platform_groups: Vec<TrayLayoutGroup>,
+    #[serde(default)]
+    pub hidden_platform_ids: Vec<String>,
+    /// 被用户禁用的平台：隐藏只影响显示，禁用才停止后台自动活动。
+    #[serde(default)]
+    pub disabled_platform_ids: Vec<String>,
 }
 
 fn default_sort_mode() -> String {
@@ -107,6 +145,8 @@ impl Default for TrayLayoutConfig {
             tray_platform_ids: default_tray_platforms(),
             ordered_entry_ids: default_ordered_entries(),
             platform_groups: default_platform_groups(),
+            hidden_platform_ids: vec![],
+            disabled_platform_ids: vec![],
         }
     }
 }
@@ -119,6 +159,7 @@ fn normalize_platform_id(id: &str) -> Option<&'static str> {
     match id.trim() {
         PLATFORM_CLAUDE_MANAGER => Some(PLATFORM_CLAUDE_MANAGER),
         PLATFORM_ANTIGRAVITY => Some(PLATFORM_ANTIGRAVITY),
+        PLATFORM_T3CODE => Some(PLATFORM_T3CODE),
         PLATFORM_CODEX => Some(PLATFORM_CODEX),
         PLATFORM_ZED => Some(PLATFORM_ZED),
         PLATFORM_GITHUB_COPILOT => Some(PLATFORM_GITHUB_COPILOT),
@@ -129,12 +170,14 @@ fn normalize_platform_id(id: &str) -> Option<&'static str> {
         PLATFORM_CODEBUDDY => Some(PLATFORM_CODEBUDDY),
         PLATFORM_CODEBUDDY_CN => Some(PLATFORM_CODEBUDDY_CN),
         PLATFORM_QODER => Some(PLATFORM_QODER),
+        PLATFORM_QODER_CN => Some(PLATFORM_QODER_CN),
         PLATFORM_ZCODE => Some(PLATFORM_ZCODE),
         PLATFORM_TRAE => Some(PLATFORM_TRAE),
         PLATFORM_TRAE_SOLO | "trae-solo" => Some(PLATFORM_TRAE_SOLO),
         PLATFORM_TRAE_CN | "trae-cn" => Some(PLATFORM_TRAE_CN),
         PLATFORM_TRAE_SOLO_CN | "trae-solo-cn" => Some(PLATFORM_TRAE_SOLO_CN),
         PLATFORM_WORKBUDDY => Some(PLATFORM_WORKBUDDY),
+        PLATFORM_MINIMAX_CODE => Some(PLATFORM_MINIMAX_CODE),
         _ => None,
     }
 }
@@ -178,25 +221,11 @@ fn normalize_tray_platforms(
         return sanitized;
     }
 
-    let has_legacy_all = contains_platform(&sanitized, PLATFORM_ANTIGRAVITY)
-        && contains_platform(&sanitized, PLATFORM_CODEX)
-        && contains_platform(&sanitized, PLATFORM_GITHUB_COPILOT)
-        && contains_platform(&sanitized, PLATFORM_WINDSURF);
+    let has_legacy_all = LEGACY_CORE_TRAY_PLATFORM_IDS
+        .iter()
+        .all(|platform| contains_platform(&sanitized, platform));
 
-    for &new_platform in &[
-        PLATFORM_ZED,
-        PLATFORM_KIRO,
-        PLATFORM_CURSOR,
-        PLATFORM_CODEBUDDY,
-        PLATFORM_CODEBUDDY_CN,
-        PLATFORM_QODER,
-        PLATFORM_ZCODE,
-        PLATFORM_TRAE,
-        PLATFORM_TRAE_SOLO,
-        PLATFORM_TRAE_CN,
-        PLATFORM_TRAE_SOLO_CN,
-        PLATFORM_WORKBUDDY,
-    ] {
+    for &new_platform in &MIGRATED_TRAY_PLATFORM_IDS {
         let already_present = contains_platform(&sanitized, new_platform);
         let was_in_raw_order = raw_order_has_new.contains(&new_platform);
         let looks_like_old_default = !already_present
@@ -394,22 +423,16 @@ fn normalize_config(
 ) -> TrayLayoutConfig {
     let ordered_platform_ids = normalize_order(&config.ordered_platform_ids);
 
-    let raw_order_new_platforms: Vec<&str> = [
-        PLATFORM_KIRO,
-        PLATFORM_CURSOR,
-        PLATFORM_CODEBUDDY,
-        PLATFORM_CODEBUDDY_CN,
-        PLATFORM_QODER,
-        PLATFORM_TRAE,
-        PLATFORM_TRAE_SOLO,
-        PLATFORM_TRAE_CN,
-        PLATFORM_TRAE_SOLO_CN,
-        PLATFORM_WORKBUDDY,
-    ]
-    .iter()
-    .filter(|&&p| config.ordered_platform_ids.iter().any(|id| id.trim() == p))
-    .copied()
-    .collect();
+    let raw_order_new_platforms: Vec<&str> = MIGRATED_TRAY_PLATFORM_IDS
+        .iter()
+        .filter(|&&p| {
+            config
+                .ordered_platform_ids
+                .iter()
+                .any(|id| normalize_platform_id(id) == Some(p))
+        })
+        .copied()
+        .collect();
 
     let platform_groups = normalize_platform_groups(&config.platform_groups);
     let ordered_entry_ids = normalize_ordered_entries(
@@ -428,7 +451,33 @@ fn normalize_config(
         ),
         ordered_entry_ids,
         platform_groups,
+        hidden_platform_ids: config.hidden_platform_ids.clone(),
+        disabled_platform_ids: config.disabled_platform_ids.clone(),
     }
+}
+
+/// 平台是否在「平台布局」中被用户禁用。
+///
+/// 后台自动活动（token 保活、账号扫描等）统一用这个入口判断是否跳过某平台。
+/// 注意「隐藏」只影响显示，这里判断的是「禁用」集合，两者正交。
+pub fn is_platform_enabled(platform_id: &str) -> bool {
+    let disabled = load_tray_layout().disabled_platform_ids;
+    if disabled.is_empty() {
+        return true;
+    }
+    let normalize = |id: &str| match id.trim() {
+        "antigravity_ide" => Some("antigravity_ide"),
+        "codex_api_service" => Some("codex_api_service"),
+        "workbuddy_ai" => Some("workbuddy_ai"),
+        "claude" => Some(PLATFORM_CLAUDE_MANAGER),
+        "github_copilot" => Some(PLATFORM_GITHUB_COPILOT),
+        id => normalize_platform_id(id),
+    };
+    let Some(normalized) = normalize(platform_id) else {
+        // 未知平台 ID 不做禁用判断，避免误停后台任务
+        return true;
+    };
+    !disabled.iter().any(|id| normalize(id) == Some(normalized))
 }
 
 pub fn load_tray_layout() -> TrayLayoutConfig {
@@ -479,7 +528,22 @@ pub fn save_tray_layout(
     tray_platform_ids: Vec<String>,
     ordered_entry_ids: Option<Vec<String>>,
     platform_groups: Option<Vec<TrayLayoutGroup>>,
+    hidden_platform_ids: Option<Vec<String>>,
+    disabled_platform_ids: Option<Vec<String>>,
 ) -> Result<TrayLayoutConfig, String> {
+    // 旧版前端不传这些字段：保留已落盘的值，而不是清空它
+    let existing = if hidden_platform_ids.is_none() || disabled_platform_ids.is_none() {
+        Some(load_tray_layout())
+    } else {
+        None
+    };
+    let hidden_platform_ids = hidden_platform_ids
+        .or_else(|| existing.as_ref().map(|config| config.hidden_platform_ids.clone()))
+        .unwrap_or_default();
+    let disabled_platform_ids = disabled_platform_ids
+        .or_else(|| existing.as_ref().map(|config| config.disabled_platform_ids.clone()))
+        .unwrap_or_default();
+
     let normalized = normalize_config(
         TrayLayoutConfig {
             sort_mode,
@@ -487,6 +551,8 @@ pub fn save_tray_layout(
             tray_platform_ids,
             ordered_entry_ids: ordered_entry_ids.unwrap_or_default(),
             platform_groups: platform_groups.unwrap_or_else(default_platform_groups),
+            hidden_platform_ids,
+            disabled_platform_ids,
         },
         false,
     );
@@ -589,5 +655,156 @@ mod tests {
         assert_eq!(group.name, "My Trae");
         assert_eq!(group.platform_ids, [PLATFORM_TRAE, PLATFORM_TRAE_SOLO]);
         assert_eq!(group.default_platform_id, PLATFORM_TRAE_SOLO);
+    }
+
+    #[test]
+    fn minimax_code_platform_id_is_the_frontend_canonical_id() {
+        // The frontend syncs `orderedPlatformIds` verbatim, so the tray-layout id
+        // must match the canonical frontend platform id (`minimaxcode`).
+        assert_eq!(PLATFORM_MINIMAX_CODE, "minimaxcode");
+        assert_eq!(
+            normalize_platform_id("minimaxcode"),
+            Some(PLATFORM_MINIMAX_CODE)
+        );
+
+        let default = default_order();
+        assert!(default.contains(&PLATFORM_MINIMAX_CODE.to_string()));
+        assert!(!default.iter().any(|id| id == "minimax_code"));
+
+        let normalized = normalize_order(&default);
+        assert_eq!(normalized.len(), SUPPORTED_PLATFORM_IDS.len());
+        assert!(normalized.contains(&PLATFORM_MINIMAX_CODE.to_string()));
+        assert!(!normalized.iter().any(|id| id == "minimax_code"));
+
+        // Legacy persisted ids used the "minimax_code" spelling before the
+        // canonical frontend id ("minimaxcode") was adopted. It is intentionally
+        // not recognized as a distinct platform, but normalize_order re-adds the
+        // canonical id so an old persisted list does not drop the platform.
+        assert!(normalize_platform_id("minimax_code").is_none());
+        let legacy = normalize_order(&["minimax_code".to_string()]);
+        assert!(legacy.contains(&PLATFORM_MINIMAX_CODE.to_string()));
+    }
+
+    #[test]
+    fn t3code_tray_layout_persists_checked_and_unchecked_states() {
+        assert_eq!(normalize_platform_id("t3code"), Some(PLATFORM_T3CODE));
+
+        let defaults = TrayLayoutConfig::default();
+        assert!(defaults
+            .ordered_platform_ids
+            .contains(&PLATFORM_T3CODE.to_string()));
+        assert!(defaults
+            .tray_platform_ids
+            .contains(&PLATFORM_T3CODE.to_string()));
+        assert!(defaults
+            .ordered_entry_ids
+            .contains(&"platform:t3code".to_string()));
+
+        let checked = normalize_config(defaults.clone(), false);
+        assert!(checked
+            .tray_platform_ids
+            .contains(&PLATFORM_T3CODE.to_string()));
+
+        let mut unchecked_config = defaults.clone();
+        unchecked_config
+            .tray_platform_ids
+            .retain(|id| id != PLATFORM_T3CODE);
+        let saved_unchecked = normalize_config(unchecked_config, false);
+        assert!(!saved_unchecked
+            .tray_platform_ids
+            .contains(&PLATFORM_T3CODE.to_string()));
+
+        // Reloading an explicitly saved layout that already knows about `t3code`
+        // must keep `t3code` unchecked even when all 4 legacy core platforms are checked.
+        let reloaded_unchecked = normalize_config(saved_unchecked, true);
+        assert!(!reloaded_unchecked
+            .tray_platform_ids
+            .contains(&PLATFORM_T3CODE.to_string()));
+
+        // Upgrading a legacy layout that did not yet include `t3code` in orderedPlatformIds
+        // migrates `t3code` into trayPlatformIds automatically.
+        let mut legacy = defaults;
+        legacy
+            .ordered_platform_ids
+            .retain(|id| id != PLATFORM_T3CODE);
+        legacy
+            .tray_platform_ids
+            .retain(|id| id != PLATFORM_T3CODE);
+        let migrated = normalize_config(legacy, true);
+        assert!(migrated
+            .tray_platform_ids
+            .contains(&PLATFORM_T3CODE.to_string()));
+    }
+
+    #[test]
+    fn migrated_tray_platforms_partition_supported_ids_and_persist_unchecked_state() {
+        let mut partitioned: Vec<&str> = LEGACY_CORE_TRAY_PLATFORM_IDS
+            .iter()
+            .chain(MIGRATED_TRAY_PLATFORM_IDS.iter())
+            .copied()
+            .collect();
+        let mut supported: Vec<&str> = SUPPORTED_PLATFORM_IDS.to_vec();
+        partitioned.sort_unstable();
+        supported.sort_unstable();
+        assert_eq!(partitioned, supported);
+
+        let defaults = TrayLayoutConfig::default();
+        for platform in MIGRATED_TRAY_PLATFORM_IDS {
+            let mut unchecked_config = defaults.clone();
+            unchecked_config
+                .tray_platform_ids
+                .retain(|id| id != platform);
+            let saved_unchecked = normalize_config(unchecked_config, false);
+            assert!(
+                !saved_unchecked
+                    .tray_platform_ids
+                    .contains(&platform.to_string()),
+                "platform '{platform}' should stay unchecked on save"
+            );
+
+            let reloaded_unchecked = normalize_config(saved_unchecked, true);
+            assert!(
+                !reloaded_unchecked
+                    .tray_platform_ids
+                    .contains(&platform.to_string()),
+                "platform '{platform}' should stay unchecked after reload"
+            );
+
+            let mut legacy = defaults.clone();
+            legacy.ordered_platform_ids.retain(|id| id != platform);
+            legacy.tray_platform_ids.retain(|id| id != platform);
+            let migrated = normalize_config(legacy, true);
+            assert!(
+                migrated.tray_platform_ids.contains(&platform.to_string()),
+                "legacy config missing '{platform}' in orderedPlatformIds should migrate it into trayPlatformIds"
+            );
+        }
+
+        // Hyphenated legacy Trae spellings in orderedPlatformIds still count as
+        // already-known platforms so explicit unchecks survive reload.
+        for (legacy_alias, canonical) in [
+            ("trae-solo", PLATFORM_TRAE_SOLO),
+            ("trae-cn", PLATFORM_TRAE_CN),
+            ("trae-solo-cn", PLATFORM_TRAE_SOLO_CN),
+        ] {
+            let mut config = defaults.clone();
+            config.ordered_platform_ids = config
+                .ordered_platform_ids
+                .into_iter()
+                .map(|id| {
+                    if id == canonical {
+                        legacy_alias.to_string()
+                    } else {
+                        id
+                    }
+                })
+                .collect();
+            config.tray_platform_ids.retain(|id| id != canonical);
+            let reloaded = normalize_config(config, true);
+            assert!(
+                !reloaded.tray_platform_ids.contains(&canonical.to_string()),
+                "alias '{legacy_alias}' should preserve unchecked state for '{canonical}'"
+            );
+        }
     }
 }

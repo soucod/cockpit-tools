@@ -36,6 +36,32 @@ export interface CodexModelProviderAccountSnapshot {
   accountName: string;
 }
 
+export function resolveCodexModelProviderForAccount(
+  provider: CodexModelProvider,
+  apiKey: string,
+  account?: CodexAccount,
+): CodexModelProvider {
+  const key = provider.apiKeys.find(item => item.apiKey.trim() === apiKey.trim());
+  const providerBaseUrl = normalizeBaseUrl(provider.baseUrl);
+  // Older account records can own a catalog before the key has a model configuration.
+  if (!account?.api_model_catalog?.length || !account.openai_api_key?.trim()
+    || account.openai_api_key.trim() !== apiKey.trim()
+    || !providerBaseUrl || normalizeBaseUrl(resolveAccountUsageBaseUrl(account)) !== providerBaseUrl
+    || key?.modelCatalog !== undefined) {
+    return resolveCodexModelProviderForApiKey(provider, apiKey);
+  }
+  return resolveCodexModelProviderForApiKey({
+    ...provider,
+    modelCatalog: account.api_model_catalog,
+    modelContextWindows: account.api_model_context_windows,
+    supportsVision: account.api_supports_vision === true,
+    modelCapabilities: Object.fromEntries(
+      Object.entries(account.api_model_vision_support ?? {}).map(([model, supportsVision]) => [model, { supportsVision }]),
+    ),
+    visionRoutingModel: account.api_vision_routing_model ?? undefined,
+  }, apiKey);
+}
+
 export function mergeCodexModelProviderCredentialInput(
   provider: CodexModelProvider | null,
   fallback: {
@@ -45,6 +71,7 @@ export function mergeCodexModelProviderCredentialInput(
     apiBaseUrl: string;
     apiKey: string;
     apiKeyName?: string | null;
+    usageApiKey?: string;
     sourceTag?: string | null;
     modelCatalog?: string[];
     modelContextWindows?: Record<string, number>;
@@ -124,6 +151,20 @@ export function findCodexAccountsReferencingModelProvider(
       return matchesId || matchesBaseUrl;
     })
     .map((account) => account.id);
+}
+
+/** Deletion depends on local ownership, never on credential or account health. */
+export function findCodexAccountsForModelProviderDeletion(
+  providers: CodexModelProviderReference[],
+  accounts: CodexAccount[],
+): string[] {
+  const providerIds = new Set(providers.map(provider => provider.id.trim()).filter(Boolean));
+  const baseUrls = new Set(providers.map(provider => normalizeBaseUrl(provider.baseUrl)).filter(Boolean));
+  return accounts.filter(account => {
+    if ((account.auth_mode ?? "").trim().toLowerCase() !== "apikey") return false;
+    return providerIds.has(account.api_provider_id?.trim() ?? "")
+      || baseUrls.has(normalizeBaseUrl(resolveAccountUsageBaseUrl(account)));
+  }).map(account => account.id);
 }
 
 export function buildCodexModelProviderAccountSnapshot(

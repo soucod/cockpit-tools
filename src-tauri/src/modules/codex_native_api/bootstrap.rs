@@ -10,17 +10,28 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 pub(super) const MAX_EVENTS: usize = 16;
-pub(super) const MAX_BYTES: usize = 64 << 10;
+pub(super) const MAX_BYTES: usize = 512 << 10;
 // A peer may wait for an interrupt after response.created. Never hide its ID
 // indefinitely while waiting for a second event.
 pub(super) const MAX_HOLD: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Only known metadata with no model output or tool execution can be replayed.
 pub(super) fn handshake(event: &Value) -> bool {
-    matches!(event.get("type").and_then(Value::as_str), Some(
-        "response.created" | "response.queued" | "response.in_progress" | "keepalive" | "codex.rate_limits"
-        | "codex.response.metadata" | "response.metadata"
-    )) && pre_execution(event) || empty_output_event(event)
+    let kind = event.get("type").and_then(Value::as_str);
+    (kind.is_some_and(|kind| {
+        matches!(
+            kind,
+            "response.created"
+                | "response.queued"
+                | "response.in_progress"
+                | "keepalive"
+                | "codex.rate_limits"
+                | "codex.response.metadata"
+                | "response.metadata"
+                | "response.subscription_usage"
+        ) || kind.starts_with("responsesapi.")
+    }) && pre_execution(event))
+        || empty_output_event(event)
 }
 
 fn empty_output_event(event: &Value) -> bool {
@@ -92,12 +103,15 @@ impl Fence {
     pub(super) fn active(&self) -> bool { self.active }
     pub(super) fn observe(&mut self, event: Option<&Value>, bytes: usize, grok: bool) -> Option<(u16,Value)> {
         if !self.active { return None; }
-        self.bytes=self.bytes.saturating_add(bytes);
-        if self.bytes>=MAX_BYTES { self.active=false;return None; }
-        let Some(event)=event else {return None};
+        let Some(event)=event else {
+            self.bytes=self.bytes.saturating_add(bytes);
+            if self.bytes>=MAX_BYTES { self.active=false; }
+            return None;
+        };
         if handshake(event) {
+            self.bytes=self.bytes.saturating_add(bytes);
             self.events+=1;
-            if self.events>=MAX_EVENTS {self.active=false;}
+            if self.bytes>=MAX_BYTES || self.events>=MAX_EVENTS {self.active=false;}
             return None;
         }
         self.active=false;
@@ -144,6 +158,13 @@ pub(super) fn rejection(event: &Value) -> Option<(u16, Value)> {
         && super::capabilities::pre_execution_rejection(400, event)
     {
         return Some((400, event.clone()));
+    }
+    if super::upstream_errors::policy_refusal(event) {
+        return super::upstream_errors::chat_failure(event, 400)
+            .map(|error| (error.status, event.clone()));
+    }
+    if super::quota_exhaustion::code(event).is_some() && !http_execution_observed(event) {
+        return Some((429, event.clone()));
     }
     // A generic invalid_request_error may carry a contradictory capacity hint.
     // Classify its real status/body before synthesizing a retryable HTTP status.
@@ -214,7 +235,9 @@ pub(super) fn rejection(event: &Value) -> Option<(u16, Value)> {
         status
     } else if super::upstream_errors::model_unavailable(400, event, "") {
         404
-    } else if super::transient_rate_limit::applies(event) {
+    } else if super::upstream_errors::chat_failure(event, 0)
+        .is_some_and(|error| error.status == 429)
+    {
         429
     } else if [&*code, &*kind].iter().any(|v| {
         matches!(
@@ -249,10 +272,11 @@ pub(super) fn rejection(event: &Value) -> Option<(u16, Value)> {
             return None;
         }
         // Capacity is transient availability, not evidence of exhausted quota.
-        503
+        super::upstream_errors::chat_failure(event, 503)
+            .map_or(503, |error| error.status)
     };
     let mut body = json!({"error": error});
-    // Preserve Retry-After/reset hints, including wrapped event headers.
+    // Preserve Retry-After/reset hints without copying the entire wrapped body.
     for key in [
         "headers",
         "retry_after",
@@ -263,6 +287,9 @@ pub(super) fn rejection(event: &Value) -> Option<(u16, Value)> {
         if let Some(value) = event.get(key) {
             body[key] = value.clone();
         }
+    }
+    if let Some(delay) = super::events::retry_after_event(event) {
+        body["retry_after"] = json!(delay.as_secs_f64());
     }
     Some((status, body))
 }
@@ -395,7 +422,7 @@ pub(super) fn pre_execution(event: &Value) -> bool {
                 || response_envelope && key == "reasoning" && value.as_object().is_some_and(|fields| {
                     fields.iter().all(|(key,value)| match key.as_str() {
                         "effort" => value.is_null() || value.as_str().is_some_and(|v| matches!(v,"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|"ultra")),
-                        "summary" | "generate_summary" => value.is_null() || value.as_str().is_some_and(|v| matches!(v,"auto"|"concise"|"detailed")),
+                        "summary" | "generate_summary" => value.is_null() || value.as_str().is_some_and(|v| matches!(v,"none"|"auto"|"concise"|"detailed")),
                         _ => false,
                     })
                 })
@@ -409,6 +436,10 @@ pub(super) fn pre_execution(event: &Value) -> bool {
                 .is_none_or(|value| value.is_null() || value.as_u64() == Some(0))
     }
     metadata_only(event, event.get("object").and_then(Value::as_str) == Some("response"))
+        && event.get("body").filter(|body| body.is_object()).is_none_or(|body| {
+            metadata_only(body, false)
+                && body.get("response").is_none_or(|value| metadata_only(value, true))
+        })
         && event
             .get("response")
             .is_none_or(|value| metadata_only(value, true))
@@ -622,7 +653,10 @@ async fn probe_inner(
     let mut reject = None;
     let mut hold_deadline = None;
     let mut json_prefix = Vec::new();
-    if source.is_sse || chat {
+    let responses_json = !source.is_sse && !chat && headers.get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next().is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json")));
+    if source.is_sse || chat || responses_json {
         'read: loop {
             let mut stop = state.stop.clone();
             let next = tokio::select! {
@@ -668,6 +702,7 @@ async fn probe_inner(
                         vec![]
                     };
                     if events.is_empty() {
+                        if responses_json { break 'read; }
                         return Err(ServiceError::new(
                             502,
                             "incomplete_upstream_stream",
@@ -678,13 +713,29 @@ async fn probe_inner(
                 }
             };
             for frame in events {
-                if size >= MAX_BYTES || count >= MAX_EVENTS { break 'read; }
+                if count >= MAX_EVENTS { break 'read; }
                 // Comments and incomplete JSON do not expose a response ID.
                 // Start the bounded hold only once a complete semantic event
                 // can actually be forwarded; otherwise a slow first error can
                 // escape the retry path before any response was published.
                 if !official && frame.value.is_some() && hold_deadline.is_none() {
                     hold_deadline = Some(tokio::time::Instant::now() + MAX_HOLD);
+                }
+                if responses_json {
+                    if let Some(mut value) = frame.value {
+                        if official {
+                            super::official_fallback::normalize_sharing_quota_error(&mut value);
+                        }
+                        if !http_execution_observed(&value) {
+                            if super::quota_exhaustion::code(&value).is_some() {
+                                reject = Some((429, value));
+                            } else if policy.continuous_overload_retry && super::overload::event(&value) {
+                                reject = rejection(&value).or_else(|| Some((503, value)));
+                            }
+                        }
+                        break 'read;
+                    }
+                    continue;
                 }
                 if chat {
                     if let Some(error) = super::upstream_errors::chat_frame_failure(&frame) {
@@ -706,7 +757,10 @@ async fn probe_inner(
                     }
                     continue;
                 }
-                let Some(event) = frame.value else { continue };
+                let Some(mut event) = frame.value else { continue };
+                if official && matches!(super::events::response_terminal_kind(&event), Some("error" | "response.failed")) {
+                    super::official_fallback::normalize_sharing_quota_error(&mut event);
+                }
                 #[cfg(test)]
                 if official {
                     trace_official_gate(&event, gate_started);

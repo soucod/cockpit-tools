@@ -1,12 +1,12 @@
 //! Bounded retries before response bytes are exposed to a caller.
-use crate::modules::codex_native_api::deadline::{self, Deadline};
 use super::{
-    contract::{ExecutionPolicy, OfficialFallbackFailure, ServiceError, WireApi},
+    contract::{ExecutionPolicy, OfficialFallbackFailure, Route, ServiceError, WireApi},
     events::retry_after_headers,
     lifecycle::{stopping_error, RequestTracker},
     mapping::{self, Prepared},
     server::AppState,
 };
+use crate::modules::codex_native_api::deadline::{self, Deadline};
 use axum::http::{header, HeaderValue, StatusCode};
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -44,17 +44,19 @@ pub(super) async fn send(
                 "The selected account does not support the original native Chat request",
             ));
         }
-        return send_inner(
+        return Box::pin(send_bounded(
             state,
             prepared,
             tracker,
             compact,
             policy,
             Some((&raw.body, raw.endpoint)),
-        )
+        ))
         .await;
     }
-    send_inner(state, prepared, tracker, compact, policy, None).await
+    // Keep the retry state machine off callers' stacks. HTTP and WebSocket
+    // bridging both wrap it in their own execution deadlines.
+    Box::pin(send_bounded(state, prepared, tracker, compact, policy, None)).await
 }
 
 pub(super) async fn send_native_chat(
@@ -65,15 +67,83 @@ pub(super) async fn send_native_chat(
     body: &Value,
     endpoint: &str,
 ) -> Result<reqwest::Response, ServiceError> {
-    send_inner(
+    Box::pin(send_bounded(
         state,
         prepared,
         tracker,
         false,
         policy,
         Some((body, endpoint)),
-    )
+    ))
     .await
+}
+
+async fn send_bounded(
+    state: &Arc<AppState>,
+    prepared: &mut Prepared,
+    tracker: &mut RequestTracker,
+    compact: bool,
+    policy: &ExecutionPolicy,
+    raw: Option<(&Value, &str)>,
+) -> Result<reqwest::Response, ServiceError> {
+    let recovery = tracker.network_recovery.clone();
+    recovery.check()?;
+    let result = tokio::select! {
+        biased;
+        result = Box::pin(send_inner(state, prepared, tracker, compact, policy, raw)) => result,
+        _ = recovery.wait() => Err(recovery.error()),
+    };
+    if let Err(error) = &result {
+        use super::diagnostics::ConnectionRecoveryStopReason as StopReason;
+        let reason = match error.code {
+            super::network_recovery::CODE => recovery.stop_reason(),
+            "upstream_total_timeout" => StopReason::RequestDeadline,
+            "service_stopping" => StopReason::ServiceStopping,
+            "client_cancelled" | "client_disconnected" => StopReason::ClientCancelled,
+            _ if matches!(error.status, 401 | 403 | 409) => StopReason::NonRetryable,
+            _ => StopReason::RequestFailed,
+        };
+        tracker.finish_connection_recovery(reason);
+    }
+    result
+}
+
+pub(super) fn stream_bootstrap_can_retry(
+    tracker: &RequestTracker,
+    policy: &ExecutionPolicy,
+) -> bool {
+    tracker.stream_bootstrap_retries < policy.bootstrap_retries && !tracker.stream_metadata_retry
+}
+
+/// A remote Cockpit gateway negotiates the Codex client tool-search
+/// capability on its own, so its requests keep the hosted tool declaration.
+fn remote_cockpit_upstream(route: &Route) -> bool {
+    let Some(value) = route
+        .headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let Some(key) = value
+        .strip_prefix("Bearer ")
+        .or_else(|| value.strip_prefix("bearer "))
+    else {
+        return false;
+    };
+    crate::modules::codex_remote_service::is_known(&route.base_url, key.trim())
+}
+
+/// Third-party Responses upstreams have no Codex client tool-search adapter:
+/// their Responses API rejects the hosted `tool_search` tool type. The
+/// official Codex backend, the independent ChatGPT plan grant and Grok keep
+/// their own adapters.
+fn route_rejects_client_tool_search(route: &Route) -> bool {
+    route.wire_api == WireApi::Responses
+        && !route.chatgpt
+        && !route.chatgpt_plan
+        && !super::grok_errors::applies(route)
+        && !remote_cockpit_upstream(route)
 }
 
 async fn send_inner(
@@ -90,20 +160,26 @@ async fn send_inner(
     let mut refreshed = false;
     // Selection can skip incompatible candidates without dispatching anything.
     // Only replacements of actual upstream attempts consume this budget.
-    let mut credential_attempts = 0;
+    let mut credential_attempts = if tracker.overload.continuous() {
+        // A WebSocket-to-HTTP reopen can start partway through a pool round.
+        prepared.request.excluded_account_ids.len()
+    } else {
+        0
+    };
     let mut send_attempts = 0u8;
     let mut status_attempts = 0u8;
     let mut open_attempts = 1u8;
     let mut round_attempted = false;
-    let mut bootstrap_attempts = 0u8;
     let mut local_fallback_sources = std::collections::HashSet::new();
     let mut last_upstream_failure: Option<ServiceError> = None;
+    let mut local_quota_rejections = std::collections::HashSet::new();
     let deadline = prepared
         .execution
         .total_deadline
         .min(tracker.deadline(policy.total_timeout));
     let mut previous_open_deadline = None;
     loop {
+        tracker.network_recovery.check()?;
         let deadline = tracker.overload.deadline(deadline);
         let compact = compact
             || (prepared.route.wire_api == WireApi::Anthropic && super::anthropic_compact::triggered(&prepared.body))
@@ -119,6 +195,9 @@ async fn send_inner(
             prepared.execution = prepared.execution.renew_open();
         }
         previous_open_deadline = Some(prepared.execution.open_deadline);
+        // Send preparation reads the task-local budget. Bind it to this
+        // attempt even when the caller is still scoped to the initial one.
+        let attempt_execution = prepared.execution.clone();
         if raw.is_some() && (prepared.route.wire_api != WireApi::Chat || prepared.route.chatgpt) {
             return Err(ServiceError::new(
                 503,
@@ -136,13 +215,14 @@ async fn send_inner(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
-        let chat = prepared.route.wire_api == WireApi::Chat && !compact;
+        let chat = prepared.route.wire_api == WireApi::Chat && (!compact || prepared.route.compact_endpoint.is_none());
         let anthropic = prepared.route.wire_api == WireApi::Anthropic;
+        let inline_compaction = super::codex_wire::uses_inline_compaction(&prepared.route, compact);
         let path = if let Some((_, endpoint)) = raw {
             endpoint
         } else if chat {
             "chat/completions"
-        } else if compact {
+        } else if compact && !inline_compaction {
             "responses/compact"
         } else {
             "responses"
@@ -153,11 +233,40 @@ async fn send_inner(
             body
         } else {
             let mut body = prepared.body.clone();
+            body = attempt_execution
+                .run(super::anthropic_compact::expand_wire(state, body))
+                .await?;
+            if chat && body["input"].as_array().is_some_and(|input| input.iter().any(|item| {
+                matches!(item["type"].as_str(), Some("function_call" | "custom_tool_call"))
+                    && item.pointer("/extra_content/google/thought_signature").is_none()
+            })) {
+                if let Some(scope) = super::anthropic_search_cache::scope(prepared) {
+                    let identity = state.identity.clone();
+                    body = attempt_execution.run(super::blocking::run_prepared(state, move || {
+                        identity.restore_chat_tool_signatures(&scope, body)
+                    })).await?;
+                }
+            }
+            if prepared.source_headers.get("x-cockpit-compat-source").is_some_and(|source| source == "claude")
+                && (chat || anthropic || route_rejects_client_tool_search(&prepared.route))
+            {
+                super::compat::lower_claude_tool_search(&mut body)?;
+            }
+            if !prepared.route.chatgpt
+                || prepared.route.chatgpt_plan
+                || prepared.request.auxiliary.as_deref() == Some("responses.websocket")
+            {
+                super::responses_http_input::normalize_external_results(&mut body);
+            }
             super::multi_agent_transport::sanitize_reasoning(prepared, &mut body);
             if chat || anthropic || super::grok_errors::applies(&prepared.route) {
                 super::multi_agent_transport::prepare(prepared, &mut body)?;
             }
-            if chat { super::chat_upstream::responses_to_chat(&body)? } else { body }
+            if chat {
+                if compact || super::anthropic_compact::triggered(&body) { super::anthropic_compact::prepare(&mut body)?; }
+                if super::chatgpt_plan_tools::has_client_declaration(&body) { super::chatgpt_plan_tools::prepare(&mut body)?; }
+                super::chat_upstream::responses_to_chat(&body)?
+            } else { body }
         };
         if prepared.request.auxiliary.as_deref() == Some("responses.websocket") {
             // The replay retains the downstream socket envelope. Each HTTP
@@ -227,13 +336,39 @@ async fn send_inner(
                 &mut headers,
                 &mut body,
                 prepared.route.chatgpt && !super::grok_errors::applies(&prepared.route),
-                compact,
+                compact && !inline_compaction,
             )?;
+            if inline_compaction {
+                super::codex_wire::add_compaction_trigger(&mut body)?;
+            }
         }
         if raw.is_none() && !chat && !anthropic && !super::grok_errors::applies(&prepared.route) {
             super::multi_agent_transport::prepare(prepared, &mut body)?;
         }
+        if prepared.route.chatgpt && prepared.source_headers.get("x-cockpit-compat-source").is_some_and(|value| value == "claude")
+            && body["max_output_tokens"].as_u64().is_some_and(|tokens| (1..16).contains(&tokens)) {
+            body["max_output_tokens"] = Value::from(16);
+        }
         let codex_backend = prepared.route.chatgpt && !super::grok_errors::applies(&prepared.route);
+        headers.remove(super::compat_http::CLAUDE_CACHE_SCOPE);
+        if !compact && !chat && !anthropic && (codex_backend || prepared.route.chatgpt_plan) {
+            headers.remove("x-claude-code-session-id");
+            headers.remove("x-claude-code-agent-id");
+            if let Some(scope) = prepared.source_headers.get(super::compat_http::CLAUDE_CACHE_SCOPE)
+                .and_then(|value| value.to_str().ok())
+                .filter(|_| body.get("prompt_cache_key").is_none())
+            {
+                // Each upstream attempt uses its selected account and model.
+                // The request's Claude session and agent never leave the gateway.
+                body["prompt_cache_key"] = Value::String(super::compat_http::cache_digest([
+                    "claude-code-cache",
+                    &prepared.caller.id,
+                    &prepared.route.owner_id,
+                    body["model"].as_str().unwrap_or(&prepared.route.model),
+                    scope,
+                ]));
+            }
+        }
         if codex_backend || prepared.route.chatgpt_plan {
             super::codex_cpa_wire::sanitize_input_ids(&mut body);
         }
@@ -241,17 +376,48 @@ async fn send_inner(
             &mut headers, &body, codex_backend && !prepared.route.chatgpt_plan, &prepared.route.headers,
         )?;
         prepared.multi_agent_context.capture_final(&body);
-        prepared.binding.retain_transmitted_input_blobs(&body);
         let base_url = endpoint.as_ref().map_or(prepared.route.base_url.as_str(), |endpoint| {
             endpoint.base_url.as_str()
         });
+        let deepseek_responses = path == "responses"
+            && prepared.route.wire_api == WireApi::Responses
+            && crate::modules::codex_account::is_official_deepseek_base_url(base_url);
+        if path == "responses" && prepared.route.wire_api == WireApi::Responses {
+            if route_rejects_client_tool_search(&prepared.route) {
+                // A stale client catalog can still declare the hosted Codex
+                // tool-search tool. Third-party Responses APIs reject that
+                // tool type, so it never reaches the upstream.
+                crate::modules::codex_protocol::strip_client_tool_search(&mut body);
+            }
+            if deepseek_responses
+                || crate::modules::codex_protocol::is_deepseek_model(&prepared.route.model)
+            {
+                if let Some(effort) = body.pointer_mut("/reasoning/effort") {
+                    if let Some(normalized) = effort.as_str()
+                        .and_then(crate::modules::codex_protocol::normalize_deepseek_reasoning_effort)
+                    {
+                        *effort = Value::String(normalized.into());
+                    }
+                }
+            }
+            if deepseek_responses {
+                super::responses_tool_history::restore_deepseek_reasoning_text(&mut body);
+                super::responses_tool_history::normalize_deepseek_reasoning_history(&mut body);
+                super::responses_tool_history::normalize_deepseek_tool_history(&mut body);
+            }
+        }
+        prepared.binding.retain_transmitted_input_blobs(&body);
+        super::opencode_go::apply_session_header(
+            base_url, &prepared.caller.id, &prepared.binding, &mut tracker.opencode_go_session, &mut headers,
+        );
         let url = if anthropic {
             state.anthropic_search.restore(super::anthropic_search_cache::scope(prepared).as_deref(),&mut body);
             body = if compact { super::anthropic_compact::messages(&body)? } else { super::anthropic::responses_to_messages(&body)? };
             headers.insert("anthropic-version", HeaderValue::from_static(super::anthropic::VERSION));
             super::anthropic::endpoint(base_url, "messages")?
         } else { format!("{}/{}", base_url.trim_end_matches('/'), path) };
-        let streaming = !compact && body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+        let streaming = (!compact || inline_compaction)
+            && body.get("stream").and_then(Value::as_bool).unwrap_or(false);
         headers.insert(
             header::ACCEPT,
             HeaderValue::from_static(if streaming {
@@ -261,36 +427,138 @@ async fn send_inner(
             }),
         );
         tracker.field_compat.apply(&prepared.route, &mut body);
+        let protocol = if anthropic {
+            WireApi::Anthropic
+        } else if chat || raw.is_some() {
+            WireApi::Chat
+        } else {
+            WireApi::Responses
+        };
+        let parent = if protocol == WireApi::Responses {
+            state.reasoning_proofs.parent(prepared, &body)
+        } else {
+            None
+        };
+        prepared.reasoning_ceiling_proof = attempt_execution
+            .run(super::reasoning_policy::check_dispatch_with_parent(
+                state,
+                &prepared.caller,
+                &prepared.route,
+                &prepared.source_body,
+                &body,
+                protocol,
+                parent,
+            ))
+            .await?;
         let request = prepared.route.client.post(url).headers(headers).json(&body);
         let (client, request) = request.build_split();
-        let request = request.map_err(|error| super::diagnostics::transport_failure(
-            502, "upstream_request_invalid", "Unable to prepare the upstream request", &error,
-        ))?;
-        let (request, plain_request) = super::http_compression::request(
-            state, request, codex_backend && !prepared.route.chatgpt_plan,
-        ).await?;
-        tracker.check_quota_before_send()?;
+        let request = request.map_err(|error| {
+            super::diagnostics::transport_failure(
+                502,
+                "upstream_request_invalid",
+                "Unable to prepare the upstream request",
+                &error,
+            )
+        })?;
+        let compress = codex_backend
+            && !prepared.route.chatgpt_plan
+            && !super::http_compression::has_duplicate_inline_images(&body);
+        let (request, plain_request) = attempt_execution
+            .run(super::http_compression::request(state, request, compress))
+            .await?;
+        if let Err(error) = tracker.check_quota_before_send() {
+            let safe_replay = mapping::local_quota_prepared_replay_is_safe(prepared);
+            if error.code == "quota_reserved"
+                && error.upstream_not_sent
+                && !prepared.transport_pinned
+                && !prepared.compact
+                && prepared.image_route_request.is_none()
+                && prepared.request.target_account_id.is_none()
+                && safe_replay
+                && local_quota_rejections.insert(prepared.route.account_id.clone())
+            {
+                // No upstream operation has started for this candidate. Drop
+                // both references to its permit and exclude it for this request
+                // without charging a credential retry or reporting a failure.
+                tracker.release_route();
+                let mut stop = state.stop.clone();
+                let replacement = tokio::select! {
+                    _ = stop.wait() => Err(stopping_error()),
+                    result = deadline::timeout_at(deadline, mapping::retry_local_quota_account(state, prepared)) =>
+                        result.map_err(|_| total_timeout())?,
+                };
+                match replacement {
+                    Ok(()) => {
+                        send_attempts = 0;
+                        status_attempts = 0;
+                        open_attempts = 1;
+                        refreshed = false;
+                        tracker.routed(&prepared.caller, &prepared.route, &prepared.request.model);
+                        tracker.routing_identity(&prepared.request);
+                        tracker.track_rebuild(prepared.binding.rebuild_abort_handle());
+                        tracker.prepared_metadata(&prepared);
+                        // Preserve the original opening deadline across local
+                        // skips; genuine later retry attempts may renew it.
+                        previous_open_deadline = None;
+                        continue;
+                    }
+                    Err(replacement_error)
+                        if state.stop.stopped() || tokio::time::Instant::now() >= deadline =>
+                    {
+                        return Err(replacement_error);
+                    }
+                    Err(replacement_error) => {
+                        return Err(last_upstream_failure.clone().unwrap_or_else(|| {
+                            if matches!(replacement_error.code, "no_available_account" | "quota_reserved") {
+                                error
+                            } else {
+                                replacement_error
+                            }
+                        }));
+                    }
+                }
+            }
+            return Err(last_upstream_failure.clone().unwrap_or(error));
+        }
         let mut stop = state.stop.clone();
         let mut connect_failed = false;
-        let open_deadline = deadline.cap(prepared.execution.prepare_deadline());
+        let mut recoverable_connect = false;
+        let mut connect_failure = None;
+        if let Some(bytes) = request.body().and_then(reqwest::Body::as_bytes) {
+            tracker.network_recovery.observe_request_bytes(bytes.len() as u64);
+        }
+        let open_deadline = deadline.cap(attempt_execution.prepare_deadline());
         if tokio::time::Instant::now() >= open_deadline {
             return Err(if tokio::time::Instant::now() >= deadline {
                 total_timeout()
             } else {
-                super::connection_error::timeout(&prepared.route)
+                super::connection_error::timeout_with_request_bytes(
+                    &prepared.route,
+                    tracker.max_request_bytes(),
+                )
             });
         }
         let mut inspecting_rejection = false;
+        let opening = super::request_upload::Opening::new(open_deadline, deadline, policy.open_timeout);
+        let native_upload = codex_backend && !prepared.route.chatgpt_plan;
+        let progress_opening = super::request_upload::Opening::eligible(&request, native_upload)
+            || plain_request.as_ref().is_some_and(|plain| {
+                super::request_upload::Opening::eligible(plain, native_upload)
+            });
         let result = tokio::select! {
             biased;
             _ = stop.wait() => Err(stopping_error()),
-            result = deadline::timeout_at(open_deadline, async {
+            result = opening.run_if(progress_opening, async {
                 tracker.begin_attempt("http");
+                tracker.stream_recovery = super::stream_recovery::Candidate::capture(prepared, &body, &request);
                 if let Some(bytes) = request.body().and_then(reqwest::Body::as_bytes) { tracker.upstream_request_bytes(bytes.len()); }
                 tracker.capability_fallback(prepared.capability_fallback.clone());
-                tracker.payload("upstream_request", "http", request.headers(), &body.to_string());
+                tracker.payload_with("upstream_request", "http", request.headers(), || body.to_string());
                 tracker.upstream_headers(request.headers());
-                let response = client.execute(request).await?;
+                tracker.quota_request_started();
+                let response = opening.execute(&client, request, native_upload).await?;
+                tracker.network_recovery.recovered();
+                tracker.finish_connection_recovery(super::diagnostics::ConnectionRecoveryStopReason::Recovered);
                 // Keep decoder/read failures separate from connection failures:
                 // an error body is not permission to replay a dispatched turn.
                 if matches!(response.status().as_u16(), 400 | 415) {
@@ -305,9 +573,10 @@ async fn send_inner(
                         tracker.attempt_result(response.status().as_u16(), false, Some("compressed_request_rejected"));
                         drop(response);
                         tracker.begin_attempt("http");
+                        tracker.stream_recovery = super::stream_recovery::Candidate::capture(prepared, &body, &plain);
                         if let Some(bytes) = plain.body().and_then(reqwest::Body::as_bytes) { tracker.upstream_request_bytes(bytes.len()); }
                         tracker.upstream_headers(plain.headers());
-                        return client.execute(plain).await.map(Ok);
+                        return opening.execute(&client, plain, native_upload).await.map(Ok);
                     }
                 }
                 Ok(Ok(response))
@@ -315,32 +584,80 @@ async fn send_inner(
                 Ok(Ok(value)) => Ok(value),
                 Ok(Err(error)) => {
                     connect_failed = error.is_connect() || error.is_builder();
-                    Err(super::connection_error::request(&prepared.route, &error))
+                    recoverable_connect = transient_unsent_connect(&error);
+                    if error.is_connect() && !error.is_builder() {
+                        connect_failure = Some(super::diagnostics::ConnectFailureMetadata::from_reqwest(&error));
+                    }
+                    Err(super::connection_error::request_with_request_bytes(
+                        &prepared.route,
+                        &error,
+                        tracker.max_request_bytes(),
+                    ))
                 },
                 Err(_) if inspecting_rejection => Ok(Err(ServiceError::new(504, "upstream_idle_timeout", "Upstream compression rejection body did not complete before the deadline"))),
                 Err(_) if tokio::time::Instant::now() >= deadline => Err(total_timeout()),
-                Err(_) => Err(super::connection_error::timeout(&prepared.route)),
+                Err(_) => Err(super::connection_error::timeout_with_request_bytes(
+                    &prepared.route,
+                    tracker.max_request_bytes(),
+                )),
             }
         };
         let mut response = match result {
             Ok(Ok(value)) => value,
             Ok(Err(error)) => return Err(error),
             Err(error) => {
+                let mut discarded = false;
                 if connect_failed {
+                    // This candidate has no upstream outcome to retain, but its
+                    // failed pool must not be reused by the next client request.
+                    if error.transport_failure_kind().is_some() {
+                        if let Some(identity) = prepared.route.transport_identity.as_deref() {
+                            state.host.invalidate_transport(identity);
+                        }
+                    }
                     // reqwest proves no HTTP request reached the account.
                     // Keep any earlier real failure, but omit this candidate.
-                    tracker.discard_unsent_attempt();
+                    discarded = if let Some(failure) = connect_failure.take() {
+                        tracker.discard_unsent_attempt_with_diagnostic(failure)
+                    } else {
+                        tracker.discard_unsent_attempt()
+                    };
                 } else {
                     tracker.attempt_error(&error);
                 }
-                if state.stop.stopped() || tokio::time::Instant::now() >= deadline {
-                    return Err(error);
+                if state.stop.stopped() {
+                    return Err(stopping_error());
                 }
-                // No received output is not proof that a sent official turn
-                // did not execute. Only a definite connection failure may be
-                // rebuilt; headers timeouts and disconnects remain ambiguous.
-                if prepared.route.chatgpt_plan && !connect_failed {
-                    return Err(error);
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(total_timeout());
+                }
+                let unsent_recovery = recoverable_connect
+                    && discarded
+                    && !tracker.has_upstream_attempt()
+                    && error.transport_failure_kind().is_some();
+                if unsent_recovery {
+                    tracker
+                        .network_recovery
+                        .observe_unsent_connect(&error, policy);
+                } else {
+                    tracker.network_recovery.observe(&error, policy);
+                }
+                tracker.network_recovery.check()?;
+                if unsent_recovery {
+                    recover_unsent_connect(
+                        state,
+                        prepared,
+                        tracker,
+                        &error,
+                        deadline,
+                        &mut local_fallback_sources,
+                    )
+                    .await?;
+                    send_attempts = 0;
+                    status_attempts = 0;
+                    open_attempts = 1;
+                    refreshed = false;
+                    continue;
                 }
                 let official_connect_failed = prepared.route.chatgpt_plan && connect_failed;
                 if official_connect_failed && local_fallback_sources.insert(prepared.route.account_id.clone()) {
@@ -359,23 +676,13 @@ async fn send_inner(
                 let stream_open_failed = streaming && error.code == "upstream_connect_timeout";
                 if stream_open_failed && open_attempts < policy.stream_open_max_attempts.max(1) {
                     open_attempts += 1;
+                    renew_transport_after_failure(state, prepared, tracker, &error).await?;
                     continue;
                 }
-                // Exhausting this route's open budget must not consume network
-                // retries, but a self-contained request may still change routes.
-                if !connect_failed && !stream_open_failed && send_attempts < policy.send_retries {
-                    send_attempts += 1;
-                    delay(
-                        state,
-                        retry_delay(policy, send_attempts),
-                        policy.send_retry_max_delay,
-                        deadline,
-                    )
-                    .await?;
-                    renew_transport_after_tls(state, prepared, tracker, &error).await?;
-                    continue;
-                }
-                if (connect_failed || credential_limit_allows(policy, credential_attempts))
+                let can_retry_send = !connect_failed && !stream_open_failed;
+                let try_alternate = !can_retry_send || send_attempts >= 1 || policy.send_retries == 0;
+                if try_alternate
+                    && (connect_failed || credential_limit_allows(policy, credential_attempts))
                     && can_switch_account(prepared)
                 {
                     // A transport error does not identify a bad credential.
@@ -395,6 +702,13 @@ async fn send_inner(
                         tracker.prepared_metadata(&prepared);
                         continue;
                     }
+                }
+                if can_retry_send && send_attempts < policy.send_retries {
+                    send_attempts += 1;
+                    let (backoff, maximum) = retry_delay(policy, send_attempts);
+                    delay(state, backoff, maximum, deadline).await?;
+                    renew_transport_after_failure(state, prepared, tracker, &error).await?;
+                    continue;
                 }
                 if !round_attempted
                     && cooldown_round(state, prepared, tracker, policy, deadline, error.status)
@@ -429,8 +743,11 @@ async fn send_inner(
         tracker.upstream_response_headers(response.headers());
         tracker.quota_headers(response.headers());
         let status = response.status();
+        if protocol == WireApi::Responses && status == StatusCode::BAD_REQUEST {
+            tracker.responses_history_rejection(prepared, &body, compact);
+        }
         if status.is_success()
-            && !compact
+            && (!compact || policy.continuous_overload_retry)
             && (prepared.route.wire_api == WireApi::Responses || (chat && streaming))
         {
             let probe = async {
@@ -454,24 +771,15 @@ async fn send_inner(
             response = match probe.await {
                 Ok(response) => response,
                 Err(error)
-                    if !prepared.route.chatgpt_plan && matches!(
+                    if stream_bootstrap_can_retry(tracker, policy) && matches!(
                         error.code,
                         "upstream_stream_error"
                             | "incomplete_upstream_stream"
                             | "upstream_timeout"
                             | "upstream_idle_timeout"
-                    ) && bootstrap_attempts < policy.bootstrap_retries =>
+                    ) =>
                 {
-                    tracker.attempt_error(&error);
-                    bootstrap_attempts += 1;
-                    delay(
-                        state,
-                        policy.retry_base_delay,
-                        policy.retry_max_delay,
-                        deadline,
-                    )
-                    .await?;
-                    renew_transport_after_tls(state, prepared, tracker, &error).await?;
+                    retry_stream_bootstrap(state, prepared, tracker, policy, deadline, &error).await?;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -487,6 +795,9 @@ async fn send_inner(
         let mut capability_rejection = false;
         let mut official_failure = None;
         let mut upstream_error_code = None;
+        let mut explicit_capacity = false;
+        let mut capacity_excluded = false;
+        let mut exhausted = None;
         if !status.is_success() {
             let inspected = inspect_status_error(
                 state,
@@ -495,9 +806,38 @@ async fn send_inner(
                 deadline,
                 &prepared.route.model,
                 super::grok_errors::applies(&prepared.route),
+                prepared.route.chatgpt_plan,
             )
             .await?;
-            if prepared.route.wire_api == WireApi::Responses && !prepared.route.chatgpt_plan && inspected.10.as_ref().is_some_and(|error| tracker.field_compat.rejected_for(prepared, &body, inspected.0.status().as_u16(), error)) {
+            if deepseek_responses && inspected.0.status() == StatusCode::BAD_REQUEST
+                && inspected.2.as_deref().is_some_and(
+                    super::responses_tool_history::deepseek_rejected_missing_reasoning,
+                )
+            {
+                let error = ServiceError::new(
+                    400,
+                    "deepseek_reasoning_replay_required",
+                    "DeepSeek rejected the replay because a previous tool turn is missing the required reasoning text.",
+                );
+                tracker.attempt_error(&error);
+                tracker.capture_request_fault(true);
+                return Err(error);
+            }
+            exhausted = inspected.10.as_ref().and_then(super::quota_exhaustion::code);
+            explicit_capacity = inspected.10.as_ref().is_some_and(super::overload::event);
+            capacity_excluded = inspected.10.as_ref().is_some_and(super::overload::excluded);
+            if match prepared.route.wire_api {
+                WireApi::Responses => !prepared.route.chatgpt_plan,
+                WireApi::Chat => !prepared.route.chatgpt,
+                WireApi::Anthropic => false,
+            } && inspected.10.as_ref().is_some_and(|error| {
+                tracker.field_compat.rejected_for(
+                    prepared,
+                    &body,
+                    inspected.0.status().as_u16(),
+                    error,
+                )
+            }) {
                 tracker.field_compat.commit_reasoning(prepared);
                 tracker.attempt_result(400, false, Some(tracker.field_compat.reason()));
                 continue;
@@ -529,6 +869,9 @@ async fn send_inner(
             (headers, body) => headers.or(body),
         };
         tracker.set_retry_after(wait);
+        if let Some(code) = exhausted {
+            super::quota_exhaustion::record(state, tracker, &prepared.route, code, status.as_u16(), wait, deadline).await?;
+        }
         if !status.is_success() {
             let code = upstream_error_code.as_deref().unwrap_or("upstream_http_error");
             let message = failure_message.clone().unwrap_or_else(|| "Upstream rejected the request".into());
@@ -540,26 +883,51 @@ async fn send_inner(
         if !status.is_success() {
             tracker.capture_transient_rate_limit(last_upstream_failure.as_ref().is_some_and(|error| error.transient_rate_limit));
         }
-        if prepared.route.chatgpt_plan {
-            if let Some(failure) = official_failure.as_mut() {
-                failure.retry_after = wait;
-                // An actual upstream rejection affects health even when the
-                // conversation cannot be replayed on a different credential.
-                super::execution::within(state, async {
-                    state.host.observe_official_failure(&prepared.route, &prepared.route.model, failure).await;
-                    Ok(())
-                }).await?;
+        let official_fallback_considered =
+            prepared.route.chatgpt_plan && official_failure.is_some();
+        let official_auth_failure = prepared.route.chatgpt_plan
+            && official_failure.as_ref().is_some_and(|failure| {
+                super::official_fallback::reason(failure) == Some("authorization_failed")
+            });
+        let overload = !request_scoped
+            && exhausted.is_none()
+            && !model_unavailable
+            && !official_auth_failure
+            && !capacity_excluded
+            && (matches!(status.as_u16(), 502 | 503 | 504)
+                || explicit_capacity
+                    && (policy.continuous_overload_retry
+                        || !last_upstream_failure.as_ref().is_some_and(|error| error.transient_rate_limit)));
+        if overload {
+            tracker.observe_overload();
+        }
+        let mut pending_official_failure: Option<(Route, OfficialFallbackFailure)> = None;
+        if let Some(failure) = official_failure.as_mut().filter(|_| prepared.route.chatgpt_plan) {
+            failure.retry_after = wait;
+            if exhausted.is_none() {
+                // Capacity recovery needs to be able to reacquire the same account.
+                if overload {
+                    let mut route = prepared.route.clone();
+                    route.permit = None;
+                    pending_official_failure = Some((route, failure.clone()));
+                } else {
+                    observe_official_failure_now(state, &prepared.route, failure).await?;
+                }
             }
         }
-        if execution_observed { return Ok(response); }
-        let official_fallback_considered = prepared.route.chatgpt_plan && official_failure.is_some();
-        let official_auth_failure = prepared.route.chatgpt_plan && official_failure.as_ref()
-            .is_some_and(|failure| super::official_fallback::reason(failure) == Some("authorization_failed"));
-        if official_fallback_considered && local_fallback_sources.insert(prepared.route.account_id.clone()) {
+        if execution_observed && !overload {
+            return Ok(response);
+        }
+        if official_fallback_considered
+            && local_fallback_sources.insert(prepared.route.account_id.clone())
+        {
             let mut failure = official_failure.expect("checked above");
             failure.retry_after = wait;
             tracker.release_route();
             if official_local(state, prepared, tracker, failure).await? {
+                if let Some((failed_official_route, failure)) = pending_official_failure.take() {
+                    observe_official_failure_now(state, &failed_official_route, &failure).await?;
+                }
                 drop(response);
                 tracker.routed(&prepared.caller, &prepared.route, &prepared.request.model);
                 tracker.routing_identity(&prepared.request);
@@ -588,6 +956,7 @@ async fn send_inner(
             return Ok(response);
         }
         if status == StatusCode::UNAUTHORIZED
+            && exhausted.is_none()
             && !refreshed
             && !model_unavailable
             && can_refresh_credentials(prepared)
@@ -620,11 +989,10 @@ async fn send_inner(
                 Err(_) => {}
             }
         }
-        let retryable = model_unavailable || official_auth_failure
-            || matches!(
-                status.as_u16(),
-                401 | 402 | 403 | 408 | 429 | 500 | 502 | 503 | 504
-            );
+        let retryable = exhausted.is_some()
+            || model_unavailable
+            || official_auth_failure
+            || matches!(status.as_u16(), 401 | 402 | 403 | 408 | 429 | 500 | 502 | 503 | 504);
         if status.as_u16() == 503 {
             tracing::info!(target: "codex_api", "[NativeAPI][recovery] request_id={} status=503 switch_allowed={} rebuild_available={} credential_attempts={} credential_limit={} status_attempts={} status_limit={}",
                 tracker.diagnostic_request_id(), can_switch_account(prepared), prepared.rebuild_plan.is_some(),
@@ -635,6 +1003,9 @@ async fn send_inner(
         // forbidden responses are never blindly retried on the same account.
         if matches!(status.as_u16(), 408 | 500 | 502 | 503 | 504)
             && !official_fallback_considered
+            && !capacity_excluded
+            && exhausted.is_none()
+            && !(policy.continuous_overload_retry && overload)
             && !model_unavailable
             && status_attempts < policy.status_retries
         {
@@ -652,22 +1023,18 @@ async fn send_inner(
             .await?;
             continue;
         }
-        let overload = !request_scoped && !compact && raw.is_none()
-            && !prepared.route.chatgpt_plan && prepared.route.wire_api == WireApi::Responses
-            && !last_upstream_failure.as_ref().is_some_and(|error| error.transient_rate_limit)
-            && upstream_error_code.as_deref().is_some_and(super::overload::capacity_code);
         let failed_route = overload.then(|| {
             let mut route = prepared.route.clone();
             route.permit = None;
             route
         });
-        let mut failure_recorded = false;
+        let mut failure_recorded = exhausted.is_some();
         if retryable
-            && credential_limit_allows(policy, credential_attempts)
+            && (!overload || tracker.overload.retries == 0)
+            && (failure_recorded || credential_limit_allows(policy, credential_attempts))
             && can_switch_account(prepared)
         {
-            if !overload { note_failed(
-                state,
+            if !overload && !failure_recorded { note_failed(state, tracker,
                 prepared,
                 if model_unavailable {
                     404
@@ -685,8 +1052,13 @@ async fn send_inner(
             tracker.release_route();
             match alternate(state, prepared, deadline).await {
                 Ok(()) => {
+                    if let Some((failed_official_route, failure)) = pending_official_failure.take() {
+                        observe_official_failure_now(state, &failed_official_route, &failure).await?;
+                    }
                     if let Some(route) = &failed_route {
-                        note_failed_route(state,route,503,wait,credential_scope,failure_message.as_deref(),deadline).await?;
+                        if !compact_availability_neutral(prepared, 503, credential_scope, failure_message.as_deref()) {
+                            note_failed_route(state, tracker,route,503,wait,credential_scope,failure_message.as_deref(),deadline).await?;
+                        }
                     }
                     drop(response);
                     credential_attempts += 1;
@@ -701,7 +1073,14 @@ async fn send_inner(
                     continue;
                 }
                 Err(error) if state.stop.stopped() || tokio::time::Instant::now() >= deadline => {
-                    return Err(error)
+                    tracing::info!(
+                        target: "codex_api",
+                        "[NativeAPI][recovery] request_id={} status={} early_exit_reason={}",
+                        tracker.diagnostic_request_id(),
+                        status.as_u16(),
+                        if state.stop.stopped() { "service_stopping" } else { "deadline_expired" }
+                    );
+                    return Err(error);
                 }
                 // Preserve the real upstream status if the alternate pool is exhausted.
                 Err(error) => {
@@ -710,14 +1089,33 @@ async fn send_inner(
             }
         }
         if let Some(route) = &failed_route {
-            if super::overload::retry_same(state,prepared,tracker,wait,deadline,policy.retry_max_delay).await? {
+            if let Some(recovery) = super::overload::retry(state,prepared,tracker,wait,deadline,policy).await? {
+                if recovery == super::overload::RetryRoute::Alternate {
+                    if let Some((failed_official_route, failure)) = pending_official_failure.take() {
+                        observe_official_failure_now(state, &failed_official_route, &failure).await?;
+                    }
+                }
                 drop(response);
+                if policy.continuous_overload_retry {
+                    credential_attempts = usize::from(recovery == super::overload::RetryRoute::Alternate);
+                }
+                if recovery == super::overload::RetryRoute::Alternate {
+                    send_attempts = 0;
+                    status_attempts = 0;
+                    open_attempts = 1;
+                    refreshed = false;
+                }
                 continue;
             }
-            note_failed_route(state,route,503,wait,credential_scope,failure_message.as_deref(),deadline).await?;
+            if let Some((failed_official_route, failure)) = pending_official_failure.take() {
+                observe_official_failure_now(state, &failed_official_route, &failure).await?;
+            }
+            if !compact_availability_neutral(prepared, 503, credential_scope, failure_message.as_deref()) {
+                note_failed_route(state, tracker,route,503,wait,credential_scope,failure_message.as_deref(),deadline).await?;
+            }
             return Ok(response);
         }
-        if retryable
+        if exhausted.is_none() && retryable
             && !round_attempted
             && !compact_availability_neutral(
                 prepared,
@@ -727,8 +1125,7 @@ async fn send_inner(
             )
         {
             if !failure_recorded {
-                note_failed(
-                    state,
+                note_failed(state, tracker,
                     prepared,
                     if model_unavailable {
                         404
@@ -754,20 +1151,73 @@ async fn send_inner(
                 continue;
             }
         }
+        if let Some((failed_official_route, failure)) = pending_official_failure.take() {
+            observe_official_failure_now(state, &failed_official_route, &failure).await?;
+        }
+        if status.as_u16() == 503 {
+            let reason = if exhausted.is_some() {
+                "quota_exhausted"
+            } else if round_attempted {
+                "cooldown_round_already_attempted"
+            } else {
+                "not_overload_event"
+            };
+            tracing::info!(
+                target: "codex_api",
+                "[NativeAPI][recovery] request_id={} status={} early_exit_reason={}",
+                tracker.diagnostic_request_id(),
+                status.as_u16(),
+                reason
+            );
+        }
         return Ok(response);
     }
 }
 
+pub(super) async fn retry_stream_bootstrap(
+    state: &AppState,
+    prepared: &mut Prepared,
+    tracker: &mut RequestTracker,
+    policy: &ExecutionPolicy,
+    deadline: Deadline,
+    error: &ServiceError,
+) -> Result<(), ServiceError> {
+    tracker.attempt_error(error);
+    tracker.stream_bootstrap_retries += 1;
+    let recovery = tracker.network_recovery.clone();
+    recovery.observe(error, policy);
+    recovery.check()?;
+    let mut stop = state.stop.clone();
+    tokio::select! {
+        biased;
+        _ = stop.wait() => Err(stopping_error()),
+        _ = deadline::sleep_until(deadline) => Err(total_timeout()),
+        _ = recovery.wait() => Err(recovery.error()),
+        result = async {
+            delay(state, policy.retry_base_delay, policy.retry_max_delay, deadline).await?;
+            prepared.execution = prepared.execution.renew_open();
+            renew_transport_after_failure(state, prepared, tracker, error).await?;
+            Ok(())
+        } => result,
+    }
+}
+
 /// Called only after an existing retry fence/budget permits another attempt.
-/// Do not turn TLS recovery into an authorization refresh or a replay policy.
-pub(super) async fn renew_transport_after_tls(
+/// Do not turn transport recovery into an authorization refresh or a replay policy.
+pub(super) async fn renew_transport_after_failure(
     state: &AppState,
     prepared: &mut Prepared,
     tracker: &mut RequestTracker,
     error: &ServiceError,
 ) -> Result<(), ServiceError> {
-    if !matches!(error.transport_failure, Some(super::contract::TransportFailureKind::TlsDecrypt | super::contract::TransportFailureKind::TlsDecryptHttp2)) {
-        return Ok(());
+    if error.transport_failure_kind().is_none() {
+        if !super::stream_recovery::recoverable_disconnect(error) {
+            return Ok(());
+        }
+        // Typed transport failures have already retired the pool when recorded.
+        if let Some(identity) = prepared.route.transport_identity.as_deref() {
+            state.host.invalidate_transport(identity);
+        }
     }
     tracker.release_route();
     mapping::refresh_transport(state, prepared).await?;
@@ -778,22 +1228,17 @@ pub(super) async fn renew_transport_after_tls(
     Ok(())
 }
 
-pub(super) async fn cooldown_round(
-    state: &AppState,
-    prepared: &mut Prepared,
-    tracker: &mut RequestTracker,
-    policy: &ExecutionPolicy,
+pub(super) fn cooldown_round<'a>(
+    state: &'a AppState,
+    prepared: &'a mut Prepared,
+    tracker: &'a mut RequestTracker,
+    policy: &'a ExecutionPolicy,
     deadline: Deadline,
     status: u16,
-) -> Result<bool, ServiceError> {
-    prepared.execution = prepared.execution.renew_open();
-    let execution = prepared.execution.clone();
-    execution
-        .run(super::execution::within(
-            state,
-            cooldown_round_inner(state, prepared, tracker, policy, deadline, status),
-        ))
-        .await
+) -> impl std::future::Future<Output = Result<bool, ServiceError>> + 'a {
+    // Re-preparing a pinned continuation nests route selection inside the
+    // active send poll. Allocate this state before the caller can embed it.
+    Box::pin(cooldown_round_inner(state, prepared, tracker, policy, deadline, status))
 }
 
 async fn cooldown_round_inner(
@@ -802,10 +1247,10 @@ async fn cooldown_round_inner(
     tracker: &mut RequestTracker,
     policy: &ExecutionPolicy,
     deadline: Deadline,
-    status: u16,
+    _status: u16,
 ) -> Result<bool, ServiceError> {
     let mut request = prepared.request.clone();
-    request.excluded_account_ids.clear();
+    request.excluded_account_ids.retain(|id| tracker.quota_exhausted_accounts.contains(id));
     if let Some(image_request) = &prepared.image_route_request {
         request.model = image_request
             .model
@@ -820,17 +1265,23 @@ async fn cooldown_round_inner(
             .into(),
         );
     }
-    let mut stop = state.stop.clone();
-    let wait = tokio::select! {
-        _ = stop.wait() => return Err(stopping_error()),
-        result = deadline::timeout_at(deadline, state.host.retry_cooldown_wait(&prepared.caller, request, policy.retry_max_delay)) => result.map_err(|_| total_timeout())??,
-    };
-    let Some(mut wait) = wait else {
+    let excluded = request.excluded_account_ids.clone();
+    let wait_execution = prepared.execution.renew_open();
+    let wait = wait_execution
+        .run(super::execution::within(state, async {
+            let mut stop = state.stop.clone();
+            tokio::select! {
+                _ = stop.wait() => Err(stopping_error()),
+                result = deadline::timeout_at(
+                    deadline,
+                    state.host.retry_cooldown_wait(&prepared.caller, request, policy.retry_max_delay),
+                ) => result.map_err(|_| total_timeout())?,
+            }
+        }))
+        .await?;
+    let Some(wait) = wait else {
         return Ok(false);
     };
-    if status == 429 && !wait.is_zero() {
-        wait = wait.max(std::time::Duration::from_secs(10));
-    }
     if wait > policy.retry_max_delay || tokio::time::Instant::now() + wait >= deadline {
         return Ok(false);
     }
@@ -840,7 +1291,7 @@ async fn cooldown_round_inner(
     let mut stop = state.stop.clone();
     tokio::select! {
         _ = stop.wait() => return Err(stopping_error()),
-        result = deadline::timeout_at(deadline, mapping::retry_cooldown_round(state, prepared)) => result.map_err(|_| total_timeout())??,
+        result = deadline::timeout_at(deadline, mapping::retry_cooldown_round(state, prepared, excluded)) => result.map_err(|_| total_timeout())??,
     }
     tracker.routed(&prepared.caller, &prepared.route, &prepared.request.model);
     tracker.routing_identity(&prepared.request);
@@ -896,14 +1347,19 @@ fn has_opaque_content(value: &Value) -> bool {
     }
 }
 
-fn retry_delay(policy: &ExecutionPolicy, attempt: u8) -> Duration {
-    policy
-        .retry_base_delay
-        .saturating_mul(1u32 << u32::from(attempt.saturating_sub(1).min(8)))
+fn retry_delay(policy: &ExecutionPolicy, attempt: u8) -> (Duration, Duration) {
+    let mut base = policy.retry_base_delay;
+    let mut maximum = policy.send_retry_max_delay;
+    if base >= Duration::from_millis(200) {
+        base = base.max(Duration::from_millis(500));
+        maximum = maximum.max(Duration::from_secs(5));
+    }
+    let delay = base.saturating_mul(1u32 << u32::from(attempt.saturating_sub(1).min(8)));
+    (delay, maximum)
 }
 
 async fn note_failed(
-    state: &AppState,
+    state: &AppState, tracker: &mut RequestTracker,
     prepared: &Prepared,
     status: u16,
     wait: Option<Duration>,
@@ -915,28 +1371,30 @@ async fn note_failed(
     if compact_availability_neutral(prepared, status, credential_scope, message) {
         return Ok(());
     }
-    note_failed_classified(state, &prepared.route, status, wait, credential_scope, message, transient, deadline).await
+    note_failed_classified(state, tracker, &prepared.route, status, wait, credential_scope, message, transient, deadline).await
 }
 
 pub(super) async fn note_failed_route(
-    state: &AppState, route: &super::contract::Route, status: u16,
+    state: &AppState, tracker: &mut RequestTracker, route: &super::contract::Route, status: u16,
     wait: Option<Duration>, credential_scope: bool, message: Option<&str>, deadline: Deadline,
 ) -> Result<(), ServiceError> {
-    note_failed_classified(state, route, status, wait, credential_scope, message, false, deadline).await
+    note_failed_classified(state, tracker, route, status, wait, credential_scope, message, false, deadline).await
 }
 
 pub(super) async fn note_failed_classified(
-    state: &AppState, route: &super::contract::Route, status: u16, wait: Option<Duration>,
+    state: &AppState, tracker: &mut RequestTracker, route: &super::contract::Route, status: u16, wait: Option<Duration>,
     credential_scope: bool, message: Option<&str>, transient: bool, deadline: Deadline,
 ) -> Result<(), ServiceError> {
     let mut stop = state.stop.clone();
-    tokio::select! {
+    let result = tokio::select! {
         _ = stop.wait() => Err(stopping_error()),
         result = deadline::timeout_at(deadline, async {
             if transient { state.host.route_transient_rate_limited(route, &route.model, wait).await; }
             else { state.host.route_failed_attempt(route, &route.model, status, wait, credential_scope, message).await; }
         }) => result.map_err(|_| total_timeout()),
-    }
+    };
+    if result.is_ok() { tracker.mark_failure_cooldown_recorded(&route.account_id); }
+    result
 }
 
 fn compact_availability_neutral(
@@ -963,6 +1421,7 @@ pub(super) async fn inspect_status_error(
     deadline: Deadline,
     model: &str,
     grok: bool,
+    official: bool,
 ) -> Result<
     (
         reqwest::Response,
@@ -981,7 +1440,7 @@ pub(super) async fn inspect_status_error(
 > {
     let status = response.status();
     let version = response.version();
-    let headers = response.headers().clone();
+    let mut headers = response.headers().clone();
     let mut source = response.bytes_stream();
     let mut bytes = Vec::new();
     loop {
@@ -1012,7 +1471,9 @@ pub(super) async fn inspect_status_error(
             None => break,
         }
     }
-    let value = serde_json::from_slice::<Value>(&bytes).ok();
+    let mut value = serde_json::from_slice::<Value>(&bytes).ok();
+    let normalized_sharing_quota = official && value.as_mut()
+        .is_some_and(super::official_fallback::normalize_sharing_quota_error);
     let (normalized_status, grok_wait) = if grok {
         super::grok_errors::classify(
             status.as_u16(),
@@ -1021,7 +1482,7 @@ pub(super) async fn inspect_status_error(
                 .unwrap_or_else(|| Value::String(String::from_utf8_lossy(&bytes).into_owned())),
         )
     } else {
-        (if value.as_ref().is_some_and(super::transient_rate_limit::applies) { 429 } else { status.as_u16() }, None)
+        (if normalized_sharing_quota || value.as_ref().is_some_and(super::transient_rate_limit::applies) { 429 } else { status.as_u16() }, None)
     };
     let status = StatusCode::from_u16(normalized_status).unwrap_or(status);
     let (mut message, scope) = value
@@ -1034,6 +1495,8 @@ pub(super) async fn inspect_status_error(
         || super::diagnostics::is_cloudflare_challenge(&String::from_utf8_lossy(&bytes));
     if challenge {
         message = Some("cloudflare challenge".into());
+    } else if value.is_none() {
+        message = super::diagnostics::cloudflare_gateway_message(status, &headers).or(message);
     }
     let body_retry_after = value
         .as_ref()
@@ -1051,16 +1514,35 @@ pub(super) async fn inspect_status_error(
         && value.as_ref().is_some_and(|value| {
             super::capabilities::pre_execution_rejection(status.as_u16(), value)
         });
-    let code = value.as_ref().and_then(super::official_fallback::code).or_else(|| {
-        value.as_ref().filter(|value| super::transient_rate_limit::applies(value)).map(|_| "turn_rate_limit_exceeded".to_owned())
-    }).or_else(|| {
-        value.as_ref().filter(|value| super::overload::event(value)).map(|value| {
-            super::diagnostics::error_object(value).get("type").and_then(Value::as_str)
-                .filter(|kind| super::overload::capacity_code(kind)).unwrap_or("model_at_capacity").to_owned()
+    let code = value
+        .as_ref()
+        .and_then(super::quota_exhaustion::code)
+        .map(str::to_owned)
+        .or_else(|| value.as_ref().and_then(super::official_fallback::code))
+        .or_else(|| {
+            value
+                .as_ref()
+                .filter(|value| super::transient_rate_limit::applies(value))
+                .map(|_| "turn_rate_limit_exceeded".to_owned())
         })
-    });
-    let execution_observed = value.as_ref().is_some_and(super::bootstrap::http_execution_observed);
+        .or_else(|| {
+            value
+                .as_ref()
+                .filter(|value| super::overload::event(value))
+                .map(|value| {
+                    super::diagnostics::error_object(value)
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .filter(|kind| super::overload::capacity_code(kind))
+                        .unwrap_or("model_at_capacity")
+                        .to_owned()
+                })
+        });
+    let execution_observed = value
+        .as_ref()
+        .is_some_and(super::bootstrap::http_execution_observed);
     let request_scoped = !challenge
+        && value.as_ref().and_then(super::quota_exhaustion::code).is_none()
         && super::upstream_errors::request_fault(
             status.as_u16(),
             &value.clone().unwrap_or_else(|| Value::String(String::from_utf8_lossy(&bytes).into_owned())),
@@ -1071,6 +1553,11 @@ pub(super) async fn inspect_status_error(
         code: if model_unavailable { "official_model_unavailable".into() } else { code.clone().unwrap_or_else(|| "upstream_http_error".into()) },
         message: message.clone(), retry_after: body_retry_after,
     }).filter(|failure| super::official_fallback::reason(failure).is_some());
+    if let Some(value) = value.as_ref().filter(|_| normalized_sharing_quota) {
+        bytes = value.to_string().into_bytes();
+        headers.remove(header::CONTENT_LENGTH);
+        headers.remove(header::CONTENT_ENCODING);
+    }
     let mut rebuilt = axum::http::Response::new(bytes);
     *rebuilt.status_mut() = status;
     *rebuilt.version_mut() = version;
@@ -1088,6 +1575,27 @@ pub(super) async fn inspect_status_error(
         execution_observed,
         value.filter(|_| !challenge),
     ))
+}
+
+async fn observe_official_failure_now(
+    state: &AppState,
+    route: &Route,
+    failure: &OfficialFallbackFailure,
+) -> Result<(), ServiceError> {
+    let mut stop = state.stop.clone();
+    tokio::select! {
+        _ = stop.wait() => Err(stopping_error()),
+        result = tokio::time::timeout(
+            state.options.request_timeout,
+            state.host.observe_official_failure(route, &route.model, failure),
+        ) => result.map_err(|_| {
+            ServiceError::new(
+                504,
+                "upstream_connect_timeout",
+                "Upstream preparation exceeded the opening time limit",
+            )
+        }),
+    }
 }
 
 async fn official_local(
@@ -1113,47 +1621,162 @@ pub(super) async fn recover_before_output(
 ) -> Result<bool,ServiceError> {
     if !prepared.route.chatgpt_plan && prepared.raw_chat.is_none()
         && prepared.route.wire_api == WireApi::Responses && super::bootstrap::pre_execution(event)
-        && tracker.field_compat.rejected_for(prepared, &prepared.body, status, event) {
-        tracker.field_compat.commit_reasoning(prepared);
-        tracker.attempt_result(status, false, Some(tracker.field_compat.reason()));
-        return Ok(true);
+    {
+        let mut repaired =
+            tracker.field_compat.rejected_for(prepared, &prepared.body, status, event);
+        if !repaired
+            && prepared.route.chatgpt
+            && !super::grok_errors::applies(&prepared.route)
+            && super::encrypted_reasoning::rejection(event).is_some()
+        {
+            // Upstream sees the post-sanitization wire body (including normalized item IDs).
+            // Fall back to matching against that view when a late SSE/WS rejection names a normalized ID.
+            let mut wire = prepared.body.clone();
+            super::multi_agent_transport::sanitize_reasoning(prepared, &mut wire);
+            super::codex_cpa_wire::sanitize_input_ids(&mut wire);
+            tracker.field_compat.apply(&prepared.route, &mut wire);
+            repaired = tracker.field_compat.rejected_for(prepared, &wire, status, event);
+        }
+        if repaired {
+            tracker.field_compat.commit_reasoning(prepared);
+            tracker.attempt_result(status, false, Some(tracker.field_compat.reason()));
+            prepared.execution = prepared.execution.renew_open();
+            return Ok(true);
+        }
     }
-    if prepared.route.chatgpt_plan || prepared.raw_chat.is_some()
-        || prepared.route.wire_api!=WireApi::Responses || !super::bootstrap::pre_execution(event)
-        || super::upstream_errors::request_fault(status,event) { return Ok(false); }
+    let exhausted = super::quota_exhaustion::code(event);
+    let event_overload = super::overload::event(event);
+    if (prepared.route.chatgpt_plan && exhausted.is_none() && !event_overload)
+        || (!event_overload && (prepared.raw_chat.is_some() || prepared.route.wire_api != WireApi::Responses))
+        || !super::bootstrap::pre_execution(event)
+        || super::upstream_errors::request_fault(status,event) {
+        let reason = if prepared.route.chatgpt_plan && exhausted.is_none() && !event_overload {
+            "chatgpt_plan_pre_output_disabled"
+        } else if prepared.raw_chat.is_some() || prepared.route.wire_api != WireApi::Responses {
+            "unsupported_structured_retry"
+        } else if !super::bootstrap::pre_execution(event) {
+            "execution_observed"
+        } else {
+            "request_fault"
+        };
+        tracing::info!(
+            target: "codex_api",
+            "[NativeAPI][recovery] request_id={} status={} early_exit_reason={}",
+            tracker.diagnostic_request_id(),
+            status,
+            reason
+        );
+        return Ok(false);
+    }
     let error=super::output_error::event_failure(event,status);
     let wait=previous_wait.max(super::events::retry_after_event(event)).max(error.retry_after);
     tracker.capture_upstream_error(status,event);
     tracker.attempt_result(status,false,Some(error.code));
     tracker.set_retry_after(wait);
     let (message,scope)=super::diagnostics::upstream_error_metadata_status(status,event);
-    let overload = !error.transient_rate_limit && super::overload::event(event);
+    let overload = (policy.continuous_overload_retry || !error.transient_rate_limit)
+        && event_overload;
     let mut failed_route = prepared.route.clone();
     failed_route.permit = None;
+    let pending_official_failure =
+        (prepared.route.chatgpt_plan && exhausted.is_none()).then(|| OfficialFallbackFailure {
+            trigger_stage: "upstream",
+            status,
+            code: super::official_fallback::code(event).unwrap_or_else(|| error.code.to_owned()),
+            message: message.clone(),
+            retry_after: wait,
+        });
+    if let Some(failure) = pending_official_failure
+        .as_ref()
+        .filter(|failure| super::official_fallback::reason(failure).is_some())
+    {
+        tracker.release_route();
+        if official_local(state, prepared, tracker, failure.clone()).await? {
+            observe_official_failure_now(state, &failed_route, failure).await?;
+            tracker.routed(&prepared.caller, &prepared.route, &prepared.request.model);
+            tracker.routing_identity(&prepared.request);
+            tracker.track_rebuild(prepared.binding.rebuild_abort_handle());
+            tracker.prepared_metadata(prepared);
+            return Ok(true);
+        }
+    }
     // Do not impose the generic 60-second failure cooldown before the short
     // same-account capacity fallback has had a chance to reacquire its permit.
-    if !overload { note_failed(state,prepared,status,wait,scope,message.as_deref(),error.transient_rate_limit,deadline).await?; }
-    let used=tracker.upstream_account_ids().len().max(1);
-    if can_switch_account(prepared) && (policy.credential_retries==0 || used<usize::from(policy.credential_retries)) {
+    if let Some(code) = exhausted {
+        super::quota_exhaustion::record(state, tracker, &prepared.route, code, status, wait, deadline).await?;
+    } else if !overload && !prepared.route.chatgpt_plan {
+        note_failed(state, tracker,prepared,status,wait,scope,message.as_deref(),error.transient_rate_limit,deadline).await?;
+    }
+    let used = if policy.continuous_overload_retry && overload {
+        prepared.request.excluded_account_ids.len() + 1
+    } else {
+        tracker.upstream_account_ids().len().max(1)
+    };
+    if (!overload || tracker.overload.retries == 0)
+        && can_switch_account(prepared)
+        && (exhausted.is_some() || policy.credential_retries == 0 || used < usize::from(policy.credential_retries))
+    {
         tracker.release_route();
         match alternate(state,prepared,deadline).await {
             Ok(()) => {
-                if overload { note_failed_route(state,&failed_route,503,wait,scope,message.as_deref(),deadline).await?; }
+                if let Some(failure) = &pending_official_failure {
+                    observe_official_failure_now(state, &failed_route, failure).await?;
+                } else if overload && !compact_availability_neutral(prepared, 503, scope, message.as_deref()) {
+                    note_failed_route(state, tracker,&failed_route,503,wait,scope,message.as_deref(),deadline).await?;
+                }
                 tracker.routed(&prepared.caller,&prepared.route,&prepared.request.model);
                 tracker.routing_identity(&prepared.request);
                 tracker.track_rebuild(prepared.binding.rebuild_abort_handle());
                 tracker.prepared_metadata(prepared);
                 return Ok(true);
-            },
-            Err(error) if state.stop.stopped() || tokio::time::Instant::now()>=deadline => return Err(error),
-            Err(error) => tracing::info!(target: "codex_api", "[NativeAPI][recovery] request_id={} result=alternate_unavailable code={} status={}", tracker.diagnostic_request_id(), error.code, error.status),
+            }
+            Err(error) if state.stop.stopped() || tokio::time::Instant::now() >= deadline => {
+                tracing::info!(
+                    target: "codex_api",
+                    "[NativeAPI][recovery] request_id={} status={} early_exit_reason={}",
+                    tracker.diagnostic_request_id(),
+                    status,
+                    if state.stop.stopped() { "service_stopping" } else { "deadline_expired" }
+                );
+                return Err(error);
+            }
+            Err(error) => {
+                tracing::info!(target: "codex_api", "[NativeAPI][recovery] request_id={} result=alternate_unavailable code={} status={}", tracker.diagnostic_request_id(), error.code, error.status)
+            }
         }
     } else {
         tracing::info!(target: "codex_api", "[NativeAPI][recovery] request_id={} result=blocked switch_allowed={} accounts_used={} credential_limit={}", tracker.diagnostic_request_id(), can_switch_account(prepared), used, policy.credential_retries);
     }
     if overload {
-        if super::overload::retry_same(state,prepared,tracker,wait,deadline,policy.retry_max_delay).await? { return Ok(true); }
-        note_failed_route(state,&failed_route,503,wait,scope,message.as_deref(),deadline).await?;
+        if let Some(recovery) = super::overload::retry(state,prepared,tracker,wait,deadline,policy).await? {
+            if recovery == super::overload::RetryRoute::Alternate {
+                if let Some(failure) = &pending_official_failure {
+                    observe_official_failure_now(state, &failed_route, failure).await?;
+                }
+            }
+            return Ok(true);
+        }
+        if let Some(failure) = &pending_official_failure {
+            observe_official_failure_now(state, &failed_route, failure).await?;
+        } else if !compact_availability_neutral(prepared, 503, scope, message.as_deref()) {
+            note_failed_route(state, tracker,&failed_route,503,wait,scope,message.as_deref(),deadline).await?;
+        }
+    } else {
+        if let Some(failure) = &pending_official_failure {
+            observe_official_failure_now(state, &failed_route, failure).await?;
+        }
+        let reason = if !policy.continuous_overload_retry && error.transient_rate_limit && event_overload {
+            "transient_rate_limit_not_continuous"
+        } else {
+            "not_overload_event"
+        };
+        tracing::info!(
+            target: "codex_api",
+            "[NativeAPI][recovery] request_id={} status={} early_exit_reason={}",
+            tracker.diagnostic_request_id(),
+            status,
+            reason
+        );
     }
     Ok(false)
 }
@@ -1162,12 +1785,70 @@ pub(super) fn remaining_credential_policy(
     prepared:&Prepared, tracker:&RequestTracker, policy:&ExecutionPolicy,
 ) -> ExecutionPolicy {
     let mut remaining=policy.clone();
-    if policy.credential_retries!=0 {
-        let accounts=tracker.upstream_account_ids();
-        let used=accounts.len().saturating_sub(usize::from(accounts.contains(&prepared.route.account_id)));
+    if policy.credential_retries!=0 && !tracker.overload.continuous() {
+        let accounts = tracker.upstream_account_ids();
+        let used = accounts.len().saturating_sub(usize::from(accounts.contains(&prepared.route.account_id)));
         remaining.credential_retries=usize::from(policy.credential_retries).saturating_sub(used).max(1).min(u16::MAX as usize) as u16;
     }
     remaining
+}
+
+/// Construct the allocation synchronously so this branch's large route
+/// preparation futures are never embedded in the main retry state machine.
+fn recover_unsent_connect<'a>(
+    state: &'a Arc<AppState>,
+    prepared: &'a mut Prepared,
+    tracker: &'a mut RequestTracker,
+    error: &'a ServiceError,
+    deadline: Deadline,
+    local_fallback_sources: &'a mut std::collections::HashSet<String>,
+) -> impl std::future::Future<Output = Result<(), ServiceError>> + 'a {
+    Box::pin(async move {
+        // Release every route lease before waiting, including the Prepared
+        // copy. A refreshed route must acquire its own lease.
+        tracker.release_route();
+        prepared.route.permit = None;
+        let wait = tracker.network_recovery.connect_backoff();
+        delay(state, wait, Duration::from_secs(5), deadline).await?;
+        tracker.network_recovery.check()?;
+        if prepared.route.chatgpt_plan
+            && local_fallback_sources.insert(prepared.route.account_id.clone())
+        {
+            let failure = OfficialFallbackFailure {
+                trigger_stage: "upstream",
+                status: error.status,
+                code: "upstream_connect_failed".into(),
+                message: Some(error.message.clone()),
+                retry_after: None,
+            };
+            if official_local(state, prepared, tracker, failure).await? {
+                tracker.routed(&prepared.caller, &prepared.route, &prepared.request.model);
+                tracker.routing_identity(&prepared.request);
+                tracker.track_rebuild(prepared.binding.rebuild_abort_handle());
+                tracker.prepared_metadata(prepared);
+                return Ok(());
+            }
+        }
+        let mut replaced = false;
+        if can_switch_account(prepared) {
+            match alternate(state, prepared, deadline).await {
+                Ok(()) => replaced = true,
+                // Only an exhausted candidate set permits staying with this
+                // owner. Never swallow ACL, stop or owner errors.
+                Err(error) if error.code == "no_available_account" => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if replaced {
+            tracker.routed(&prepared.caller, &prepared.route, &prepared.request.model);
+            tracker.routing_identity(&prepared.request);
+            tracker.track_rebuild(prepared.binding.rebuild_abort_handle());
+            tracker.prepared_metadata(prepared);
+        } else {
+            renew_transport_after_failure(state, prepared, tracker, error).await?;
+        }
+        Ok(())
+    })
 }
 
 async fn alternate(
@@ -1180,6 +1861,46 @@ async fn alternate(
         _ = stop.wait() => Err(stopping_error()),
         result = deadline::timeout_at(deadline, mapping::retry_other_account(state, prepared)) => result.map_err(|_| total_timeout())?,
     }
+}
+
+/// reqwest's broad is_connect also includes failed proxy authentication and
+/// certificate validation. Require typed transient IO/timeout evidence rather
+/// than interpreting their human-readable messages as a recoverable outage.
+pub(super) fn transient_unsent_connect(source: &reqwest::Error) -> bool {
+    use std::error::Error;
+    if !source.is_connect() || source.is_builder() {
+        return false;
+    }
+    let mut transient = source.is_timeout();
+    let mut current: Option<&(dyn Error + 'static)> = Some(source);
+    for _ in 0..32 {
+        let Some(error) = current else {
+            break;
+        };
+        if error.downcast_ref::<rustls::Error>().is_some()
+            || error.downcast_ref::<native_tls::Error>().is_some()
+        {
+            return false;
+        }
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            transient |= matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::TimedOut
+            );
+            current = io
+                .get_ref()
+                .map(|inner| inner as &(dyn Error + 'static))
+                .or_else(|| error.source());
+        } else {
+            current = error.source();
+        }
+    }
+    transient
 }
 
 pub(super) async fn delay(
@@ -1200,3 +1921,85 @@ pub(super) async fn delay(
 #[cfg(test)]
 #[path = "cooldown_retry_tests.rs"]
 mod cooldown_tests;
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use std::future::Future;
+
+    fn send_size<F: Future>(
+        _: impl FnOnce(
+            &'static Arc<AppState>,
+            &'static mut Prepared,
+            &'static mut RequestTracker,
+            bool,
+            &'static ExecutionPolicy,
+            Option<(&'static Value, &'static str)>,
+        ) -> F,
+    ) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    fn recovery_size<F: Future>(
+        _: impl FnOnce(
+            &'static Arc<AppState>,
+            &'static mut Prepared,
+            &'static mut RequestTracker,
+            &'static ServiceError,
+            Deadline,
+            &'static mut std::collections::HashSet<String>,
+        ) -> F,
+    ) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    fn cooldown_size<F: Future>(
+        _: impl FnOnce(
+            &'static AppState,
+            &'static mut Prepared,
+            &'static mut RequestTracker,
+            &'static ExecutionPolicy,
+            Deadline,
+            u16,
+        ) -> F,
+    ) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    #[test]
+    fn cooldown_remapping_future_is_heap_pinned_before_retry_poll() {
+        let cooldown_bytes = cooldown_size(cooldown_round);
+        let inner_bytes = cooldown_size(cooldown_round_inner);
+        eprintln!(
+            "cooldown future layout: cooldown_round={cooldown_bytes} bytes, inner={inner_bytes} bytes"
+        );
+        assert_eq!(
+            cooldown_bytes,
+            std::mem::size_of::<usize>(),
+            "cooldown remapping must allocate its state before entering the parent retry poll"
+        );
+    }
+
+    #[test]
+    fn unsent_connection_recovery_keeps_retry_future_heap_pinned() {
+        let send_inner_bytes = send_size(send_inner);
+        let send_bounded_bytes = send_size(send_bounded);
+        let recovery_bytes = recovery_size(recover_unsent_connect);
+        eprintln!(
+            "retry future layout: send_inner={send_inner_bytes} bytes, send_bounded={send_bounded_bytes} bytes, unsent_recovery={recovery_bytes} bytes"
+        );
+        assert!(
+            send_inner_bytes < 256 * 1024,
+            "retry future must fit the default runtime stack"
+        );
+        assert!(
+            send_bounded_bytes < 4096,
+            "bounded retry must not embed its child state machine"
+        );
+        assert_eq!(
+            recovery_bytes,
+            std::mem::size_of::<usize>(),
+            "unsent recovery must be allocated before its caller constructs an async wrapper"
+        );
+    }
+}

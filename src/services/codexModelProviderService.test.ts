@@ -4,6 +4,7 @@ import { deferred, loadHookModule, settlePromises } from '../../tests/helpers/re
 import type { CodexModelProvider } from './codexModelProviderService';
 import type { CodexAccount } from '../types/codex';
 import { buildCodexModelProviderAccountSnapshot } from '../utils/codexModelProviderAccountSync';
+import opencodeGoCatalog from '../utils/opencodeGoCatalog.json';
 
 function provider(): CodexModelProvider {
   return {
@@ -71,6 +72,26 @@ test('account reconciliation creates missing official, built-in and imported pro
   await h.service.mergeCodexModelProviderApiKeysFromAccounts(source);
   assert.equal(h.writeCount(), writes);
   assert.deepEqual(source, before, 'backfill must not rewrite account credentials or routes');
+});
+
+test('OpenCode Go upgrades untouched catalogs without expanding an independently restricted key', async () => {
+  const initial = provider();
+  initial.baseUrl = opencodeGoCatalog.baseUrls[1];
+  initial.modelCatalog = [...opencodeGoCatalog.legacyModels];
+  initial.wireApi = undefined;
+  initial.apiKeys[1].modelCatalog = ['deepseek-v4-pro'];
+  const h = harness(initial);
+  const [updated] = await h.service.listCodexModelProviders();
+  assert.equal(updated.wireApi, 'chat_completions');
+  assert.equal(updated.modelCatalog?.slice(-1)[0], opencodeGoCatalog.imageModel);
+  const inherited = buildCodexModelProviderAccountSnapshot(updated, '', 'sk-first');
+  const restricted = buildCodexModelProviderAccountSnapshot(updated, '', 'sk-second');
+  assert.equal(inherited.apiModelVisionSupport?.[opencodeGoCatalog.imageModel], true);
+  assert.deepEqual(Array.from(restricted.apiModelCatalog ?? []), ['deepseek-v4-pro']);
+  const writes = h.writeCount();
+  h.service.invalidateCodexModelProviderCache();
+  await h.service.listCodexModelProviders();
+  assert.equal(h.writeCount(), writes);
 });
 
 test('missing keys and service credential references do not create providers', async () => {
@@ -279,6 +300,23 @@ test('a load failure is surfaced instead of replacing existing providers with em
   assert.equal((await h.service.listCodexModelProviders())[0].apiKeys.length, 2);
 });
 
+test('saving a reused provider key preserves each saved name across reload', async () => {
+  const h = harness();
+  for (const apiKey of ['sk-first', 'sk-second', 'sk-first']) {
+    await h.service.upsertCodexModelProviderFromCredential({
+      providerId: 'provider', providerName: 'Relay', apiKeyName: 'Relay',
+      apiBaseUrl: 'https://relay.example/v1', apiKey,
+    });
+  }
+  await h.service.renameApiKeyOnCodexModelProvider('provider', 'key-2', 'Renamed');
+  h.service.invalidateCodexModelProviderCache();
+  const [saved] = await h.service.listCodexModelProviders();
+  assert.equal(saved.name, 'Relay');
+  assert.deepEqual(Array.from(saved.apiKeys, (key) => [key.name, key.apiKey]), [
+    ['First', 'sk-first'], ['Renamed', 'sk-second'],
+  ]);
+});
+
 test('same URL keys retain independent catalogs, context and vision settings across reload and key edits', async () => {
   const h = harness();
   await h.service.updateCodexModelProvider('provider', {
@@ -401,4 +439,81 @@ test('invalid or failed scoped writes leave both provider and key settings uncha
   await assert.rejects(h.service.updateCodexModelProvider('provider', { wireApi: 'anthropic', keyModelConfig: { apiKeyId: 'key-1', config: { modelCatalog: ['new'] } } }), /disk full/);
   assert.deepEqual(h.stored(), before);
   assert.equal((await h.service.listCodexModelProviders())[0].wireApi, 'responses');
+});
+
+test('OpenAI query credentials persist independently and never enter account snapshots', async () => {
+  const official = { ...provider(), baseUrl: 'https://api.openai.com/v1' };
+  const h = harness(official);
+  const saved = await h.service.updateCodexOpenAIUsageKey('provider', 'key-1', '  admin-one  ', { apiKey: 'sk-first' });
+  assert.equal(saved.apiKeys[0].apiKey, 'sk-first');
+  assert.equal(saved.apiKeys[0].usageApiKey, 'admin-one');
+  assert.equal(saved.apiKeys[0].usageKeyVersion, 1);
+  assert.equal(saved.apiKeys[1].usageApiKey, undefined);
+  assert.ok(!JSON.stringify(buildCodexModelProviderAccountSnapshot(saved, '', 'sk-first')).includes('admin-one'));
+  h.service.invalidateCodexModelProviderCache();
+  const reloaded = (await h.service.listCodexModelProviders())[0];
+  assert.equal(reloaded.apiKeys[0].usageApiKey, 'admin-one');
+  await h.service.mergeCodexModelProviderApiKeysFromAccounts([{ ...account(), api_base_url: official.baseUrl }]);
+  assert.equal(h.stored()[0].apiKeys[0].usageApiKey, 'admin-one');
+  await h.service.updateCodexOpenAIUsageKey('provider', 'key-1', '', { apiKey: 'sk-first', usageApiKey: 'admin-one' });
+  assert.equal(h.stored()[0].apiKeys[0].usageApiKey, undefined);
+  assert.equal(h.stored()[0].apiKeys[0].apiKey, 'sk-first');
+  assert.equal(h.stored()[0].apiKeys[0].usageKeyVersion, 2);
+});
+
+test('failed and stale query-key saves preserve the current credentials', async () => {
+  const h = harness({ ...provider(), baseUrl: 'https://api.openai.com/v1' });
+  h.failWrite(new Error('disk full'));
+  await assert.rejects(h.service.updateCodexOpenAIUsageKey('provider', 'key-1', 'admin-one', { apiKey: 'sk-first' }), /disk full/);
+  assert.equal((await h.service.listCodexModelProviders())[0].apiKeys[0].usageApiKey, undefined);
+  h.failWrite(null);
+  await h.service.updateCodexOpenAIUsageKey('provider', 'key-1', 'admin-new', { apiKey: 'sk-first' });
+  await assert.rejects(h.service.updateCodexOpenAIUsageKey('provider', 'key-1', 'admin-stale', { apiKey: 'sk-first' }), /OPENAI_USAGE_CONFIG_CHANGED/);
+  await assert.rejects(h.service.updateCodexOpenAIUsageKey('provider', 'key-1', '', { apiKey: 'old-model-key', usageApiKey: 'admin-new' }), /OPENAI_USAGE_CONFIG_CHANGED/);
+  assert.equal(h.stored()[0].apiKeys[0].usageApiKey, 'admin-new');
+  await h.service.removeApiKeyFromCodexModelProvider('provider', 'key-1');
+  await assert.rejects(h.service.updateCodexOpenAIUsageKey('provider', 'key-1', 'admin-stale', { apiKey: 'sk-first', usageApiKey: 'admin-new' }), /OPENAI_USAGE_CONFIG_CHANGED/);
+  assert.equal(h.stored()[0].apiKeys.length, 1);
+});
+
+test('creating an official account optionally stores its query key without requiring one', async () => {
+  const h = harness([]);
+  const saved = await h.service.upsertCodexModelProviderFromCredential({ apiBaseUrl: 'https://api.openai.com/v1', apiKey: 'model-one', usageApiKey: 'admin-one' });
+  await h.service.upsertCodexModelProviderFromCredential({ apiBaseUrl: saved.baseUrl, apiKey: 'model-two' });
+  const keys = h.stored()[0].apiKeys;
+  assert.equal(keys[0].usageApiKey, 'admin-one');
+  assert.equal(keys[1].usageApiKey, undefined);
+  await assert.rejects(h.service.queryCodexModelProviderUsage({ baseUrl: saved.baseUrl, apiKey: 'model-two' }), /OPENAI_USAGE_NOT_CONFIGURED/);
+});
+
+test('custom quota configuration persists across reload and does not enter Codex account credentials', async () => {
+  const h = harness();
+  const config = {
+    endpoint: '/user/balance', headers: { 'User-Agent': 'cc-switch/1.0' },
+    mappings: { remaining: 'balance' }, unit: 'CNY',
+  };
+  await h.service.updateCodexModelProvider('provider', { customUsage: config });
+  assert.deepEqual(h.stored()[0].customUsage, config);
+  h.service.invalidateCodexModelProviderCache();
+  const [saved] = await h.service.listCodexModelProviders();
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.customUsage)), config);
+  assert.equal(JSON.stringify(buildCodexModelProviderAccountSnapshot(saved, 'sk-first')).includes('/user/balance'), false);
+  await h.service.updateCodexModelProvider('provider', { customUsage: null });
+  assert.equal(h.stored()[0].customUsage, undefined);
+});
+
+test('concurrent organization queries share one request while other providers retain their model key', async () => {
+  const gate = deferred<unknown>();
+  const requests: any[] = [];
+  const service = loadHookModule(new URL('./codexModelProviderService.ts', import.meta.url), {
+    './modelProviderUsageService': { queryModelProviderUsage(input: unknown) { requests.push(input); return gate.promise; } },
+  }, { URL, TextEncoder }).exports as typeof import('./codexModelProviderService');
+  const a = service.queryCodexModelProviderUsage({ baseUrl: 'https://api.openai.com/v1', apiKey: 'model-a', usageApiKey: 'admin' });
+  const b = service.queryCodexModelProviderUsage({ baseUrl: 'https://api.openai.com/v1', apiKey: 'model-b', usageApiKey: 'admin' });
+  assert.equal(requests.length, 1);
+  const relay = service.queryCodexModelProviderUsage({ baseUrl: 'https://relay.example/v1', apiKey: 'relay-model' });
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].apiKey, 'relay-model');
+  assert.equal(requests[1].usageApiKey, undefined);
+  gate.resolve({}); await Promise.all([a, b, relay]);
 });

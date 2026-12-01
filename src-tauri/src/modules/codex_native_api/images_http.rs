@@ -41,7 +41,7 @@ async fn handle(
     incoming: Request,
     operation: ImageOperation,
 ) -> Result<Response, ServiceError> {
-    let mut tracker = state.begin()?;
+    let mut tracker = state.begin_with_peer(super::super::server::request_peer(incoming.extensions()))?;
     let capture = tokio::time::timeout(
         state.options.request_timeout,
         state.host.payload_logging_enabled(),
@@ -55,10 +55,21 @@ async fn handle(
         capture,
     );
     let caller = state.authorize(incoming.headers()).await?;
+    tracker.set_operation(if operation == ImageOperation::Edit { "image_edit" } else { "image_generation" });
+    tracker.authorized(&caller, "");
     let headers = incoming.headers().clone();
-    let request = parse_request(&state, incoming, operation).await?;
+    let request = match parse_request(&state, incoming, operation).await {
+        Ok(request) => request,
+        Err(error) => {
+            tracker.fail(&error).await;
+            return Err(error);
+        }
+    };
     tracker.authorized(&caller, request.model.as_deref().unwrap_or(""));
-    tracker.admit(&caller).await?;
+    if let Err(error) = tracker.admit(&caller).await {
+        tracker.fail(&error).await;
+        return Err(error);
+    }
     let mut policy = match super::super::retry::execution_policy(&state).await {
         Ok(policy) => policy.for_images(),
         Err(error) => {
@@ -145,7 +156,7 @@ async fn handle_prepared(
         owner_committed: false,
     };
     execution.record_route();
-    if execution.selected.route.chatgpt {
+    if execution.selected.route.chatgpt && execution.selected.main_model.is_some() {
         forward_oauth(execution).await
     } else {
         forward_native(execution).await
@@ -255,7 +266,7 @@ async fn parse_request(
     let mut stop = state.stop.clone();
     let bytes = tokio::select! {
         _ = stop.wait() => return Err(stopping_error()),
-        result = tokio::time::timeout(state.options.request_timeout, to_bytes(incoming.into_body(), state.options.max_body_bytes)) =>
+        result = tokio::time::timeout(state.options.body_timeout(), to_bytes(incoming.into_body(), state.options.max_body_bytes)) =>
             result.map_err(|_| ServiceError::new(408,"request_body_timeout","Timed out reading image request"))?
                 .map_err(|_| ServiceError::new(413,"request_too_large","Image request exceeds its size limit"))?,
     };
@@ -294,6 +305,14 @@ pub(super) struct Execution {
 }
 
 impl Execution {
+    fn native_batch_remaining(&self, completed: usize) -> usize {
+        if self.selected.route.chatgpt && self.selected.main_model.is_none() {
+            (self.request.n as usize).saturating_sub(completed)
+        } else {
+            0
+        }
+    }
+
     pub(super) fn response_limit(&self) -> usize {
         if self.selected.route.chatgpt {
             self.state.options.max_response_bytes
@@ -361,8 +380,8 @@ impl Execution {
         &mut self,
         oauth: bool,
     ) -> Result<(reqwest::Response, Option<Binding>), ServiceError> {
-        if !oauth {
-            // Go's independent Images API waits for generation with one
+        if !oauth && !self.selected.route.chatgpt {
+            // Go's independent API-key Images API waits for generation with one
             // five-minute context; the OAuth stream-open/idle knobs do not apply.
             let image_timeout = std::time::Duration::from_secs(300);
             self.budget.total_deadline = self.budget.total_deadline
@@ -401,6 +420,10 @@ impl Execution {
             headers.remove(header::CONTENT_LENGTH);
             headers.remove(header::CONTENT_ENCODING);
             headers.remove(header::CONTENT_TYPE);
+            if self.selected.route.chatgpt && !oauth {
+                headers.remove(header::USER_AGENT);
+                if let Some(ua) = self.selected.route.headers.get(header::USER_AGENT) { headers.insert(header::USER_AGENT, ua.clone()); }
+            }
             headers.insert(
                 header::ACCEPT,
                 HeaderValue::from_static("application/json, text/event-stream"),
@@ -443,11 +466,15 @@ impl Execution {
             } else {
                 (
                     self.request.operation.path(),
-                    self.request.native_json(&self.selected.image_model),
+                    if self.selected.route.chatgpt {
+                        self.request.codex_native_json(&self.selected.image_model)
+                    } else {
+                        self.request.native_json(&self.selected.image_model)
+                    },
                     None,
                 )
             };
-            if oauth {
+            if self.selected.route.chatgpt {
                 super::super::account_installation::apply(
                     &self.selected.route,
                     &mut headers,
@@ -462,9 +489,23 @@ impl Execution {
                 self.selected.route.base_url.trim_end_matches('/'),
                 path
             );
+            if oauth {
+                self.budget
+                    .run(super::super::reasoning_policy::check_dispatch(
+                        &self.state,
+                        &self.caller,
+                        &self.selected.route,
+                        &self.request.original,
+                        &payload,
+                        super::super::contract::WireApi::Responses,
+                    ))
+                    .await?;
+            }
             let mut outgoing = self.selected.route.client.post(url).headers(headers);
             if !oauth {
-                if let Some(parts) = self.request.native_parts(&self.selected.image_model) {
+                let parts = if self.selected.route.chatgpt { None }
+                    else { self.request.native_parts(&self.selected.image_model) };
+                if let Some(parts) = parts {
                     let mut form = reqwest::multipart::Form::new();
                     for part in parts {
                         let mut value = reqwest::multipart::Part::bytes(part.bytes);
@@ -497,13 +538,33 @@ impl Execution {
             let open_deadline = deadline.cap(self.budget.prepare_deadline());
             let outgoing = async {
                 let built = built?;
+                #[cfg(test)]
+                super::capture_live_geometry(&built)?;
                 if tokio::time::Instant::now() >= open_deadline {
-                    return Err(ServiceError::new(504,"upstream_connect_timeout","Image upstream response headers timed out"));
+                    return Err(ServiceError::new(
+                        504,
+                        "upstream_connect_timeout",
+                        "Image upstream response headers timed out",
+                    )
+                    .with_upstream_not_sent(true));
                 }
                 self.tracker.begin_attempt("http");
-                self.tracker.payload("upstream_request", "http", built.headers(), &payload.to_string());
+                self.tracker.payload_with("upstream_request", "http", built.headers(), || payload.to_string());
                 self.tracker.upstream_headers(built.headers());
                 self.tracker.check_quota_before_send()?;
+                self.tracker.image_request_models(
+                    crate::models::codex_local_access::CodexLocalAccessImageRequestDiagnostic {
+                        requested_model: self.request.model.clone(),
+                        upstream_model: self.selected.image_model.clone(),
+                        responses_model: if oauth {
+                            payload["model"].as_str().map(str::to_owned)
+                        } else {
+                            None
+                        },
+                        upstream_status: None,
+                    },
+                );
+                self.tracker.quota_request_started();
                 client.execute(built).await.map_err(|error| {
                     super::super::diagnostics::transport_failure(502,"upstream_unavailable","Unable to connect to the image upstream",&error)
                         .with_upstream_not_sent(error.is_connect() || error.is_builder())
@@ -527,6 +588,15 @@ impl Execution {
                     }
                     if tokio::time::Instant::now() >= deadline {
                         return Err(super::super::retry::total_timeout());
+                    }
+                    // Non-streaming generation can finish before sending any headers.
+                    // A header timeout does not prove the POST was rejected; replaying
+                    // it on this or another source could generate a second image.
+                    if !streaming
+                        && error.code == "upstream_connect_timeout"
+                        && !error.upstream_not_sent
+                    {
+                        return Err(error);
                     }
                     let stream_open_timeout = streaming && error.code == "upstream_connect_timeout";
                     if stream_open_timeout {
@@ -573,11 +643,12 @@ impl Execution {
                         deadline,
                     )
                     .await?;
-                    self.renew_transport_after_tls(&error).await?;
+                    self.renew_transport_after_failure(&error).await?;
                     continue;
                 }
             };
             self.tracker.upstream_http_version(response.version());
+            self.tracker.image_upstream_status(response.status().as_u16());
             self.tracker.upstream_response_headers(response.headers());
             response = super::super::http_compression::decode_response(response)?;
             self.tracker.quota_headers(response.headers());
@@ -612,7 +683,7 @@ impl Execution {
                                     deadline,
                                 )
                                 .await?;
-                                self.renew_transport_after_tls(&error).await?;
+                                self.renew_transport_after_failure(&error).await?;
                                 continue;
                             }
                             return Err(error);
@@ -625,6 +696,7 @@ impl Execution {
             let mut model_unavailable = false;
             let mut request_scoped = false;
             let mut execution_observed = false;
+            let mut exhausted = None;
             if !response.status().is_success() {
                 let inspected = super::super::retry::inspect_status_error(
                     &self.state,
@@ -633,8 +705,10 @@ impl Execution {
                     deadline,
                     &self.selected.image_model,
                     super::super::grok_errors::applies(&self.selected.route),
+                    self.selected.route.chatgpt_plan,
                 )
                 .await?;
+                exhausted = inspected.10.as_ref().and_then(super::super::quota_exhaustion::code);
                 response = inspected.0;
                 credential_scope = inspected.1;
                 body_retry_after = inspected.3;
@@ -678,6 +752,11 @@ impl Execution {
                 (headers, body) => headers.or(body),
             };
             self.tracker.set_retry_after(retry_after);
+            if let Some(code) = exhausted {
+                super::super::quota_exhaustion::record(
+                    &self.state, &mut self.tracker, &self.selected.route, code, response.status().as_u16(), retry_after, deadline,
+                ).await?;
+            }
             if self.selected.route.chatgpt && failure_message.as_deref()
                 .is_some_and(crate::modules::codex_device_restrictions::explicit_message) {
                 return Ok((response, binding));
@@ -686,7 +765,8 @@ impl Execution {
                 self.tracker.set_retry_after(retry_after);
                 return Ok((response, binding));
             }
-            if oauth
+            if self.selected.route.chatgpt
+                && exhausted.is_none()
                 && response.status() == StatusCode::UNAUTHORIZED
                 && !refreshed
                 && !model_unavailable
@@ -735,6 +815,7 @@ impl Execution {
                 }
             }
             if matches!(response.status().as_u16(), 408 | 500 | 502 | 503 | 504)
+                && exhausted.is_none()
                 && !model_unavailable
                 && status_attempts < policy.status_retries
             {
@@ -754,20 +835,20 @@ impl Execution {
                 .await?;
                 continue;
             }
-            let mut failure_recorded = false;
-            let retryable_source = model_unavailable
-                || oauth && matches!(response.status().as_u16(), 401 | 402)
+            let mut failure_recorded = exhausted.is_some();
+            let retryable_source = exhausted.is_some() || model_unavailable
+                || self.selected.route.chatgpt && matches!(response.status().as_u16(), 401 | 402)
                 || matches!(
                     response.status().as_u16(),
                     403 | 408 | 429 | 500 | 502 | 503 | 504
                 );
             if retryable_source
-                && super::super::retry::credential_limit_allows(&policy, credential_attempts)
+                && (exhausted.is_some() || super::super::retry::credential_limit_allows(&policy, credential_attempts))
                 && self.can_switch_source()
                 && {
                     failure_recorded = true;
                     self.alternate_source(
-                        Some((
+                        exhausted.is_none().then_some((
                             if model_unavailable {
                                 404
                             } else {
@@ -790,13 +871,14 @@ impl Execution {
                 refreshed = false;
                 continue;
             }
-            if retryable_source && !round_attempted {
+            if exhausted.is_none() && retryable_source && !round_attempted {
                 if !failure_recorded {
                     let mut stop = self.state.stop.clone();
                     tokio::select! {
                         _=stop.wait()=>return Err(stopping_error()),
                         result=deadline::timeout_at(deadline,self.state.host.route_failed_attempt(&self.selected.route,&self.selected.image_model,if model_unavailable { 404 } else { response.status().as_u16() },retry_after,credential_scope,failure_message.as_deref()))=>result.map_err(|_|super::super::retry::total_timeout())?,
                     }
+                    self.tracker.mark_failure_cooldown_recorded(&self.selected.route.account_id);
                 }
                 if self
                     .cooldown_round(response.status().as_u16(), &policy, deadline)
@@ -825,8 +907,8 @@ impl Execution {
         }
     }
 
-    async fn renew_transport_after_tls(&mut self, error: &ServiceError) -> Result<(), ServiceError> {
-        if !matches!(error.transport_failure, Some(super::super::contract::TransportFailureKind::TlsDecrypt | super::super::contract::TransportFailureKind::TlsDecryptHttp2)) {
+    async fn renew_transport_after_failure(&mut self, error: &ServiceError) -> Result<(), ServiceError> {
+        if error.transport_failure_kind().is_none() {
             return Ok(());
         }
         self.tracker.release_route();
@@ -872,6 +954,7 @@ impl Execution {
                 _=stop.wait()=>return Err(stopping_error()),
                 result=deadline::timeout_at(deadline,self.state.host.route_failed_attempt(&self.selected.route,&self.selected.image_model,status,retry_after,credential_scope,message))=>{result.map_err(|_|super::super::retry::total_timeout())?;}
             }
+            self.tracker.mark_failure_cooldown_recorded(&self.selected.route.account_id);
         }
         self.tracker.release_route();
         self.selected.route.permit = None;
@@ -955,7 +1038,7 @@ impl Execution {
             force_refresh: false,
             image_generation_requested: true,
             image_input: false,
-            excluded_account_ids: vec![],
+            excluded_account_ids: self.tracker.quota_exhausted_accounts.iter().cloned().collect(),
             requires_permit: true,
             required_capabilities: Vec::new(),
             capability_fallback_from: None,
@@ -986,7 +1069,7 @@ impl Execution {
         self.selected.route.permit = None;
         super::super::retry::delay(&self.state, wait, policy.retry_max_delay, deadline).await?;
         let mut request = self.route_request.clone();
-        request.excluded_account_ids.clear();
+        request.excluded_account_ids.retain(|id| self.tracker.quota_exhausted_accounts.contains(id));
         let mut stop = self.state.stop.clone();
         let selected = tokio::select! {
             _=stop.wait()=>return Err(stopping_error()),
@@ -1038,6 +1121,87 @@ impl Execution {
             .await
             .map_err(|_| super::super::retry::total_timeout())?
     }
+}
+
+async fn collect_missing_native_images(
+    execution: &mut Execution,
+    initial: Value,
+    completed: usize,
+    mut bytes_used: usize,
+) -> Result<Value, ServiceError> {
+    let mut completed = completed;
+    let mut usage = initial.get("usage").cloned().unwrap_or(Value::Null);
+    let mut responses = vec![initial];
+    while execution.native_batch_remaining(completed) > 0 {
+        // A successful partial batch pins its owner. Ask only for the outputs
+        // still owed, while keeping the original request's total deadline.
+        execution.tracker.attempt_result(200, true, None);
+        execution.owner_committed = true;
+        execution.budget = execution.budget.renew_open();
+        execution.request.original["n"] = json!(execution.native_batch_remaining(completed));
+        let (upstream, _) = execution.send(false).await?;
+        let status = upstream.status();
+        let sse = is_sse(upstream.headers());
+        let bytes = execution.read_bounded(upstream).await?;
+        if !status.is_success() {
+            return Err(ServiceError::new(
+                status.as_u16(),
+                "image_upstream_error",
+                "An image operation was rejected by upstream",
+            ));
+        }
+        bytes_used = bytes_used.saturating_add(bytes.len());
+        if bytes_used > execution.response_limit() {
+            return Err(ServiceError::new(
+                502,
+                "upstream_response_too_large",
+                "Combined image output exceeds its size limit",
+            ));
+        }
+        let value = if sse {
+            let mut decoder = SseDecoder::new(execution.event_limit());
+            let mut events = decoder.push(&bytes)?;
+            events.extend(decoder.finish()?);
+            if decoder.has_partial_event() {
+                return Err(ServiceError::new(
+                    502,
+                    "incomplete_upstream_stream",
+                    "Native image stream has a truncated event",
+                ));
+            }
+            native_from_events(&events)?
+        } else {
+            serde_json::from_slice::<Value>(&bytes).map_err(|_| {
+                ServiceError::new(502, "invalid_image_response", "Native Images response was not valid JSON")
+            })?
+        };
+        let count = value["data"]
+            .as_array()
+            .map_or(0, Vec::len);
+        if count == 0 {
+            return Err(super::result::missing_image_output());
+        }
+        completed += count;
+        if let Some(next_usage) = value.get("usage") {
+            super::result::add_usage(&mut usage, next_usage);
+        }
+        execution.usage = Some(usage.clone()).filter(|value| !value.is_null());
+        execution.tracker.capture_usage(&execution.usage);
+        responses.push(value);
+    }
+    merge_responses(&responses)
+}
+
+async fn complete_buffered_native_images(
+    execution: &mut Execution,
+    value: &mut Value,
+    bytes_used: usize,
+) -> Result<(), ServiceError> {
+    let count = value["data"].as_array().map_or(0, Vec::len);
+    if count > 0 && execution.native_batch_remaining(count) > 0 {
+        *value = collect_missing_native_images(execution, value.take(), count, bytes_used).await?;
+    }
+    Ok(())
 }
 
 async fn forward_native(mut execution: Execution) -> Result<Response, ServiceError> {
@@ -1138,6 +1302,36 @@ async fn forward_native(mut execution: Execution) -> Result<Response, ServiceErr
                                 )
                                 .await;
                         }
+                        let completed = current.completed as usize;
+                        if current.execution.native_batch_remaining(completed) > 0 {
+                            let initial = json!({"data":[], "usage":current.usage.take()});
+                            let result = collect_missing_native_images(
+                                &mut current.execution, initial, completed, current.progress.bytes,
+                            ).await;
+                            let mut result = match result {
+                                Ok(result) => result,
+                                Err(error) => return current.error_after(error, output).await,
+                            };
+                            if let Err(error) = super::assets::normalize_output(
+                                &current.execution.state,
+                                &mut result,
+                                current.execution.request.response_format,
+                                current.execution.response_limit(),
+                                current.execution.asset_budget(),
+                            ).await {
+                                return current.error_after(error, output).await;
+                            }
+                            let events = match native_to_events(&result, current.execution.request.operation) {
+                                Ok(events) => events,
+                                Err(error) => return current.error_after(error, output).await,
+                            };
+                            for (index, mut event) in events.into_iter().enumerate() {
+                                event["output_index"] = json!(completed + index);
+                                let kind = event["type"].as_str().unwrap_or("message");
+                                output.push_str(&format!("event: {kind}\ndata: {event}\n\n"));
+                            }
+                            current.usage = result.get("usage").cloned();
+                        }
                         current
                             .execution
                             .tracker
@@ -1188,6 +1382,10 @@ async fn forward_native(mut execution: Execution) -> Result<Response, ServiceErr
                 return Err(error);
             }
         };
+        if let Err(error) = complete_buffered_native_images(&mut execution, &mut value, bytes.len()).await {
+            execution.tracker.fail(&error).await;
+            return Err(error);
+        }
         if let Err(error) = super::assets::normalize_output(
             &execution.state,
             &mut value,
@@ -1210,7 +1408,7 @@ async fn forward_native(mut execution: Execution) -> Result<Response, ServiceErr
         ));
     }
     let mut value = serde_json::from_slice::<Value>(&bytes).ok();
-    let usage = value.as_ref().and_then(|value| value.get("usage")).cloned();
+    let mut usage = value.as_ref().and_then(|value| value.get("usage")).cloned();
     execution.tracker.capture_usage(&usage);
     let succeeded = status.is_success()
         && value
@@ -1224,6 +1422,11 @@ async fn forward_native(mut execution: Execution) -> Result<Response, ServiceErr
                 "Native Images response was not valid JSON",
             )
         })?;
+        if let Err(error) = complete_buffered_native_images(&mut execution, value, bytes.len()).await {
+            execution.tracker.fail(&error).await;
+            return Err(error);
+        }
+        usage = value.get("usage").cloned();
         if let Err(error) = super::assets::normalize_output(
             &execution.state,
             value,
@@ -1422,7 +1625,7 @@ impl ImageStreamProgress {
         self.image_events = self.image_events.saturating_add(usize::from(image));
         self.completion_seen |= matches!(
             kind,
-            "response.completed" | "image_generation.completed" | "image_edit.completed"
+            "response.completed" | "response.done" | "image_generation.completed" | "image_edit.completed"
         );
         self.last_event = if kind.ends_with(".partial_image") && image {
             "image_partial"
@@ -1440,7 +1643,8 @@ impl ImageStreamProgress {
     fn failure(&self, mut error: ServiceError) -> ServiceError {
         if !matches!(
             error.code,
-            "upstream_stream_error"
+            "image_output_missing"
+                | "upstream_stream_error"
                 | "upstream_timeout"
                 | "upstream_idle_timeout"
                 | "upstream_total_timeout"
@@ -1448,7 +1652,9 @@ impl ImageStreamProgress {
         ) {
             return error;
         }
-        let stage = if self.image_events > 0 {
+        let stage = if error.code == "image_output_missing" && self.completion_seen {
+            "completed_without_image"
+        } else if self.image_events > 0 {
             "image_activity"
         } else if self.business_events > 0 {
             "business_output"
@@ -1789,7 +1995,7 @@ impl OAuthStream {
             usage_inputs.push(json!({"data":[],"usage":self.accumulator.usage}));
             self.execution.usage = merge_responses(&usage_inputs)?.get("usage").cloned();
             self.execution.tracker.capture_usage(&self.execution.usage);
-            for mut output in converted? {
+            for mut output in converted.map_err(|error| self.progress.failure(error))? {
                 let offset: usize = self
                     .results
                     .iter()

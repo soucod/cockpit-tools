@@ -7,6 +7,8 @@ use serde_json::Value;
 
 pub use super::multi_agent_compat::{ModelProfile, Options as MultiAgentOptions};
 
+pub(crate) const MIXED_MODEL_ROUTING_CALLER_ID: &str = "mixed_model_routing";
+
 #[derive(Clone, Debug, Default)]
 pub struct MultiAgentPolicy {
     pub options: MultiAgentOptions,
@@ -71,10 +73,15 @@ pub struct ExecutionPolicy {
     pub stream_open_max_attempts: u8,
     /// Zero matches Go: no overall deadline for ordinary requests.
     pub total_timeout: Duration,
+    /// Recovery after the first typed transport failure, shared across routes.
+    /// This does not limit a healthy first attempt or an active response stream.
+    pub network_recovery_timeout: Duration,
+    pub network_recovery_max_failures: u8,
     /// Maximum distinct credentials per selection round, including the first.
     /// Zero means no credential-count limit (pool, time and replay fences still apply).
     pub credential_retries: u16,
     pub retry_max_delay: Duration,
+    pub continuous_overload_retry: bool,
     pub send_retries: u8,
     pub send_retry_max_delay: Duration,
     pub retry_base_delay: Duration,
@@ -86,6 +93,7 @@ pub struct ExecutionPolicy {
     pub immediate_sse: bool,
     pub websocket_connect_timeout: Duration,
     pub websocket_initial_timeout: Duration,
+    pub websocket_fragment_timeout: Duration,
     pub websocket_idle_timeout: Duration,
     pub websocket_heartbeat: Duration,
 }
@@ -96,12 +104,15 @@ impl Default for ExecutionPolicy {
             account_switch_rebuild: true,
             open_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(180),
-            image_open_timeout: Duration::from_secs(60),
+            image_open_timeout: Duration::from_secs(600),
             image_idle_timeout: Duration::from_secs(180),
             stream_open_max_attempts: 1,
             total_timeout: Duration::ZERO,
+            network_recovery_timeout: super::network_recovery::DEFAULT_TIMEOUT,
+            network_recovery_max_failures: super::network_recovery::DEFAULT_MAX_FAILURES,
             credential_retries: 0,
             retry_max_delay: Duration::from_secs(1),
+            continuous_overload_retry: false,
             send_retries: 0,
             send_retry_max_delay: Duration::from_millis(1200),
             retry_base_delay: Duration::from_millis(200),
@@ -113,6 +124,7 @@ impl Default for ExecutionPolicy {
             immediate_sse: false,
             websocket_connect_timeout: Duration::from_secs(30),
             websocket_initial_timeout: Duration::from_secs(30),
+            websocket_fragment_timeout: Duration::from_secs(60),
             websocket_idle_timeout: Duration::from_secs(180),
             websocket_heartbeat: Duration::ZERO,
         }
@@ -123,6 +135,7 @@ impl ExecutionPolicy {
     pub fn for_images(mut self) -> Self {
         self.open_timeout = self.image_open_timeout;
         self.idle_timeout = self.image_idle_timeout;
+        self.network_recovery_timeout = self.network_recovery_timeout.max(self.image_open_timeout);
         self
     }
 }
@@ -162,12 +175,22 @@ pub struct Route {
     pub wire_api: WireApi,
     pub compact_endpoint: Option<EndpointOverride>,
     pub websocket_endpoint: Option<EndpointOverride>,
-    pub default_service_tier: Option<String>,
+    pub default_service_tier: Option<RouteServiceTier>,
     /// Held until the request or stream actually ends.
     pub permit: Option<Arc<dyn Send + Sync>>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum RouteServiceTier {
+    Default(String),
+    MemberOverride(crate::models::codex::CodexAppSpeed),
+}
+
 impl Route {
+    pub(super) fn uses_codex_session_mapping(&self) -> bool {
+        self.chatgpt && !self.chatgpt_plan
+    }
+
     pub fn continuity_id(&self) -> &str {
         self.continuity_account_id
             .as_deref()
@@ -214,6 +237,7 @@ pub struct ImageRoute {
 pub enum TransportFailureKind {
     TlsDecrypt,
     TlsDecryptHttp2,
+    Network,
 }
 
 #[derive(Clone, Debug)]
@@ -231,9 +255,26 @@ pub struct ServiceError {
     /// Proven local build/connect failure before an HTTP request reached upstream.
     /// Timeouts, read failures and WebSocket upgrade failures do not establish this.
     pub upstream_not_sent: bool,
+    /// Internal identity of a candidate rejected by the local quota gate before
+    /// dispatch. This is never exposed in the public error response.
+    pub local_rejected_account_id: Option<String>,
 }
 
 impl ServiceError {
+    /// These deadline codes are produced by our transport, never copied from
+    /// upstream error text. Retiring a pool grants no permission to replay.
+    pub(crate) fn transport_failure_kind(&self) -> Option<TransportFailureKind> {
+        self.transport_failure.or_else(|| match self.code {
+            "upstream_connect_timeout"
+            | "upstream_idle_timeout"
+            | "upstream_timeout"
+            | "websocket_connect_timeout"
+            | "websocket_send_timeout"
+            | "websocket_initial_timeout" => Some(TransportFailureKind::Network),
+            _ => None,
+        })
+    }
+
     pub fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
@@ -245,6 +286,7 @@ impl ServiceError {
             transient_rate_limit: false,
             transport_failure: None,
             upstream_not_sent: false,
+            local_rejected_account_id: None,
         }
     }
 
@@ -272,6 +314,12 @@ impl ServiceError {
         self.upstream_not_sent = upstream_not_sent;
         self
     }
+
+    pub fn with_local_rejected_account(mut self, account_id: impl Into<String>) -> Self {
+        self.local_rejected_account_id = Some(account_id.into());
+        self.upstream_not_sent = true;
+        self
+    }
 }
 
 impl std::fmt::Display for ServiceError {
@@ -284,6 +332,8 @@ impl std::error::Error for ServiceError {}
 
 #[derive(Clone, Debug)]
 pub struct RequestReport {
+    /// Address of the accepted TCP socket. Forwarded headers are not consulted.
+    pub peer_ip: Option<std::net::IpAddr>,
     pub transient_rate_limit: bool,
     /// One-way fingerprint of the actual SIWC access token for stale-error fencing.
     /// Never serialized into public logs or request payloads.
@@ -305,6 +355,7 @@ pub struct RequestReport {
     pub success: bool,
     pub elapsed: Duration,
     pub usage: Option<Value>,
+    pub input_text_characters: Option<u64>,
     pub error: Option<String>,
     pub error_message: Option<String>,
     pub credential_scope: bool,
@@ -324,7 +375,27 @@ pub struct OfficialFallbackFailure {
     pub retry_after: Option<Duration>,
 }
 
+/// An explicitly configured, single-source WorkBuddy native-delegate grant.
+/// Deliberately not Debug/Serialize: the credential is passed only to the private CLI bootstrap.
+pub struct WorkbuddyDelegateSelection {
+    pub route: Route,
+    pub source_generation: String,
+    pub access_token: String,
+    pub domestic: bool,
+    pub effort: String,
+}
+
 pub trait Host: Send + Sync + 'static {
+    /// Resolve an explicit native-delegate grant before generic routing, history
+    /// rebuilding, account reselection or retry policy can run. None preserves
+    /// the existing cloud/text and ordinary provider paths.
+    fn workbuddy_delegate_route<'a>(
+        &'a self,
+        _caller: &'a Caller,
+        _public_model: &'a str,
+    ) -> BoxFuture<'a, Result<Option<WorkbuddyDelegateSelection>, ServiceError>> {
+        Box::pin(async { Ok(None) })
+    }
     /// Retire only the failed client generation. Fast in-memory work only;
     /// existing streams keep their client clones and must not be cancelled.
     fn invalidate_transport(&self, _identity: &str) -> bool {
@@ -355,6 +426,8 @@ pub trait Host: Send + Sync + 'static {
     }
     fn quota_request_started(&self, _account_id: &str) {}
     fn check_quota_before_send(&self, _account_id: &str) -> Result<(), ServiceError> { Ok(()) }
+    /// Enqueue a bounded single-flight refresh; never perform I/O synchronously.
+    fn request_quota_refresh(&self, _account_id: &str) {}
     /// A runtime policy notification; must not perform blocking I/O.
     fn set_cooling_disabled(&self, _disabled: bool) {}
     /// Disabling affinity clears only the transient routing preference cache.
@@ -373,8 +446,19 @@ pub trait Host: Send + Sync + 'static {
     fn payload_logging_enabled(&self) -> BoxFuture<'_, bool> {
         Box::pin(async { false })
     }
+    fn overload_attempt(&self, _request_id: &str, _attempt: &super::diagnostics::DiagnosticAttempt) {}
+    fn overload_outcome(&self, _request_id: &str, _outcome: &str, _account_id: Option<&str>) {}
     fn diagnostic(&self, _context: super::diagnostics::DiagnosticContext) -> BoxFuture<'_, ()> {
         Box::pin(async {})
+    }
+    fn record_rejection(&self, _report: RequestReport) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn reasoning_ceiling<'a>(
+        &'a self,
+        _caller: &'a Caller,
+    ) -> BoxFuture<'a, Result<Option<crate::models::codex_local_access::CodexReasoningLevel>, ServiceError>> {
+        Box::pin(async { Ok(None) })
     }
     fn management<'a>(
         &'a self,
@@ -437,6 +521,11 @@ pub trait Host: Send + Sync + 'static {
             message,
         )
     }
+    fn route_quota_exhausted<'a>(
+        &'a self, route: &'a Route, status: u16, retry_after: Option<Duration>,
+    ) -> BoxFuture<'a, ()> {
+        self.route_failed_attempt(route, &route.model, status, retry_after, true, None)
+    }
     fn route_transient_rate_limited<'a>(
         &'a self, route: &'a Route, model: &'a str, retry_after: Option<Duration>,
     ) -> BoxFuture<'a, ()> {
@@ -469,6 +558,12 @@ pub trait Host: Send + Sync + 'static {
     }
     fn caller_permit<'a>(&'a self, _caller: &'a Caller) -> BoxFuture<'a, Result<Option<Arc<dyn Send + Sync>>, ServiceError>> {
         Box::pin(async { Ok(None) })
+    }
+    /// A verified rebuild may use an eligible backup before waiting for an exhausted owner.
+    fn route_for_rebuild<'a>(
+        &'a self, caller: &'a Caller, request: RouteRequest,
+    ) -> BoxFuture<'a, Result<Route, ServiceError>> {
+        self.route(caller, request)
     }
     fn route<'a>(
         &'a self,

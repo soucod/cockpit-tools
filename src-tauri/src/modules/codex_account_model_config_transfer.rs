@@ -375,6 +375,9 @@ fn prepare_model_config_import(
     if let Some(dir) = snapshot.profile_dir.as_ref() {
         let effective = model_reasoning_efforts_for_profile(dir, &document.models);
         for model in &document.models {
+            if let Err(code) = validate_ultra_reasoning_override(model, effective.get(&model.model_id)) {
+                model_config_preview_entry(&mut preview, "models", &model.model_id, "error", Some(&code));
+            }
             if model
                 .default_reasoning_effort
                 .as_ref()
@@ -552,6 +555,8 @@ fn prepare_model_config_api_import(
             ];
             if rates
                 .into_iter()
+                .chain([price.fast_long_override, price.ultrafast_long_override]
+                    .into_iter().flatten().flat_map(|rates| [rates.input, rates.cached_input, rates.output]))
                 .flatten()
                 .any(|value| !value.is_finite() || value < 0.0)
                 || price.long_context_threshold_tokens == Some(0)

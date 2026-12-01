@@ -29,13 +29,12 @@ const HISTORY_DB_STEM: &str = "thread_history";
 const HISTORY_DB_EXTENSION: &str = "sqlite";
 const SQLITE_DIR_NAME: &str = "sqlite";
 const BACKUP_DIR_NAME: &str = "cockpit-history-sanitize-backup";
-const MAX_BACKUP_FILES: usize = 3;
 const BUSY_TIMEOUT_SECONDS: u64 = 5;
 /// 单批写库的行数与字节上限：命中行按批扫描与提交，避免整库 reasoning 行同时驻留内存。
 const HISTORY_SANITIZE_BATCH_ROWS: usize = 200;
 const HISTORY_SANITIZE_BATCH_BYTES: usize = 4 * 1024 * 1024;
 /// 一次性迁移标识：标识变化时会对所有 profile 目录重新执行一次。
-const ONE_TIME_MIGRATION_ID: &str = "third_party_reasoning_content_v1";
+const ONE_TIME_MIGRATION_ID: &str = "third_party_reasoning_content_v2";
 const ONE_TIME_MIGRATION_STATE_FILE: &str = "codex_history_reasoning_sanitize.json";
 
 static HISTORY_SANITIZE_LOCK: Mutex<()> = Mutex::new(());
@@ -227,7 +226,7 @@ fn write_rollout_signature_backup(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or_default();
-    let backup_file = backup_root.join(format!("rollout-signatures-{timestamp}.json"));
+    let backup_file = backup_root.join(format!("rollout-signatures-{timestamp}-{}.json", uuid::Uuid::new_v4()));
     let serialized = serde_json::to_vec_pretty(backups)
         .map_err(|error| format!("序列化会话日志签名备份失败: {}", error))?;
     let temp_path = backup_file.with_extension("json.tmp");
@@ -240,7 +239,6 @@ fn write_rollout_signature_backup(
             error
         )
     })?;
-    prune_backup_files(&backup_root);
     modules::logger::log_info(&format!(
         "[Codex Rollout Sanitize] 已记录签名回滚备份: file={}, entries={}",
         backup_file.display(),
@@ -520,7 +518,7 @@ impl HistoryBackupWriter {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_millis())
             .unwrap_or_default();
-        let backup_file = backup_root.join(format!("sanitize-{timestamp_ms}.json"));
+        let backup_file = backup_root.join(format!("sanitize-{timestamp_ms}-{}.json", uuid::Uuid::new_v4()));
         let temp_path = backup_file.with_extension("json.tmp");
         Self {
             backup_root,
@@ -655,7 +653,6 @@ impl HistoryBackupWriter {
             )
         })?;
         self.finished = true;
-        prune_backup_files(&self.backup_root);
         Ok(Some((
             self.backup_file.clone(),
             self.rows_written,
@@ -674,21 +671,60 @@ impl Drop for HistoryBackupWriter {
     }
 }
 
-/// 把第三方 reasoning 项的 `content` 清空；官方形状（空数组）原样返回 `None`。
+/// 把第三方 reasoning 项的 `content` 清空，并移除非 GPT Fernet 形状的第三方 `encrypted_content`；
+/// 官方形状（空 `content` 且无非法密文）原样返回 `None`。
 fn sanitize_history_item_json(item_json: &str) -> Option<String> {
     let mut value: Value = serde_json::from_str(item_json).ok()?;
     let object = value.as_object_mut()?;
     if object.get("type").and_then(Value::as_str) != Some("reasoning") {
         return None;
     }
+
+    let mut changed = false;
     let has_visible_content = object
         .get("content")
         .and_then(Value::as_array)
         .is_some_and(|content| !content.is_empty());
-    if !has_visible_content {
+    if has_visible_content {
+        // When content holds typed reasoning_text parts and summary is empty,
+        // preserve them as summary_text so both GPT and DeepSeek replay stay usable.
+        let summary_empty = object.get("summary").is_none_or(|summary| {
+            summary.is_null() || summary.as_array().is_some_and(Vec::is_empty)
+        });
+        if summary_empty {
+            if let Some(parts) = object.get("content").and_then(Value::as_array) {
+                if !parts.is_empty()
+                    && parts
+                        .iter()
+                        .all(|part| part["type"] == "reasoning_text" && part["text"].is_string())
+                {
+                    let promoted: Vec<Value> = parts
+                        .iter()
+                        .map(|part| serde_json::json!({"type": "summary_text", "text": part["text"]}))
+                        .collect();
+                    object.insert("summary".to_string(), Value::Array(promoted));
+                }
+            }
+        }
+        object.insert("content".to_string(), Value::Array(Vec::new()));
+        changed = true;
+    }
+
+    let invalid_encrypted_content = match object.get("encrypted_content") {
+        Some(Value::String(raw)) => {
+            !crate::modules::codex_local_access::is_valid_gpt_reasoning_signature(raw)
+        }
+        Some(_) => true,
+        None => false,
+    };
+    if invalid_encrypted_content {
+        object.remove("encrypted_content");
+        changed = true;
+    }
+
+    if !changed {
         return None;
     }
-    object.insert("content".to_string(), Value::Array(Vec::new()));
     serde_json::to_string(&value).ok()
 }
 
@@ -718,25 +754,6 @@ fn table_has_column(connection: &Connection, table: &str, column: &str) -> Resul
         }
     }
     Ok(false)
-}
-
-fn prune_backup_files(backup_root: &Path) {
-    let Ok(entries) = fs::read_dir(backup_root) else {
-        return;
-    };
-    let mut files = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file())
-        .collect::<Vec<_>>();
-    if files.len() <= MAX_BACKUP_FILES {
-        return;
-    }
-    files.sort();
-    let remove_count = files.len() - MAX_BACKUP_FILES;
-    for path in files.into_iter().take(remove_count) {
-        let _ = fs::remove_file(path);
-    }
 }
 
 #[cfg(test)]
@@ -837,6 +854,12 @@ mod tests {
     #[test]
     fn clears_third_party_reasoning_content_and_is_idempotent() {
         let dir = make_temp_dir("codex-history-sanitize-test");
+        let backup_root = dir.join(BACKUP_DIR_NAME);
+        fs::create_dir_all(&backup_root).unwrap();
+        let previous = ["rollout-signatures-1.json", "sanitize-1.json", "sanitize-2.json"];
+        for name in previous {
+            fs::write(backup_root.join(name), name).unwrap();
+        }
         let db = create_history_db(&dir);
         let connection = Connection::open(&db).expect("open db");
         insert_item(
@@ -891,10 +914,22 @@ mod tests {
         assert!(!second.changed_anything());
 
         let backups = backup_files(&dir);
-        assert_eq!(backups.len(), 1, "应生成一份可回滚备份");
+        assert_eq!(backups.len(), previous.len() + 1);
+        for name in previous {
+            assert_eq!(fs::read_to_string(backup_root.join(name)).unwrap(), name);
+        }
+        let fresh = backups.iter()
+            .find(|path| !previous.contains(&path.file_name().unwrap().to_str().unwrap()))
+            .unwrap();
         let payload: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&backups[0]).expect("read backup"))
+            serde_json::from_str(&fs::read_to_string(fresh).expect("read backup"))
                 .expect("parse backup");
+        write_rollout_signature_backup(&dir, &[]).unwrap();
+        assert_eq!(backup_files(&dir).len(), previous.len() + 2);
+        for name in previous {
+            assert_eq!(fs::read_to_string(backup_root.join(name)).unwrap(), name);
+        }
+        assert!(fresh.is_file());
         assert_eq!(
             payload["databases"][0]["rows"][0]["item_json"].as_str(),
             Some(r#"{"type":"reasoning","id":"r1","summary":[],"content":["thinking text"]}"#),
@@ -1163,5 +1198,88 @@ mod tests {
             )
             .expect("read item");
         assert!(updated.contains(r#""content":[]"#));
+        assert!(updated.contains(r#""summary_text""#));
+    }
+
+    #[test]
+    fn strips_invalid_third_party_encrypted_content_while_keeping_valid_gpt_fernet_and_compaction() {
+        use base64::Engine;
+
+        let mut fernet = vec![0x42u8; 73];
+        fernet[0] = 0x80;
+        fernet[1..9].fill(0);
+        let valid_gpt = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(fernet);
+
+        let dir = make_temp_dir("codex-history-sanitize-signatures");
+        let db = create_history_db(&dir);
+        let connection = Connection::open(&db).expect("open db");
+        insert_item(
+            &connection,
+            "thread-1",
+            "deepseek-placeholder",
+            r#"{"type":"reasoning","id":"rs_1","summary":[],"content":[],"encrypted_content":"bf0ff0e2-ffac-4bf0-a39a-80b340896e1c-0"}"#,
+        );
+        insert_item(
+            &connection,
+            "thread-1",
+            "claude-sig",
+            r#"{"type":"reasoning","id":"rs_2","summary":[],"content":[],"encrypted_content":"claude-redacted-thinking:opaque"}"#,
+        );
+        insert_item(
+            &connection,
+            "thread-1",
+            "valid-gpt",
+            &format!(
+                r#"{{"type":"reasoning","id":"rs_3","summary":[],"content":[],"encrypted_content":"{valid_gpt}"}}"#
+            ),
+        );
+        insert_typed_item(
+            &connection,
+            "thread-1",
+            "compaction-item",
+            r#"{"type":"compaction","id":"cmp_1","encrypted_content":"opaque-compaction"}"#,
+            "compaction",
+        );
+        drop(connection);
+
+        let summary = sanitize_official_incompatible_reasoning_history(&dir).expect("sanitize");
+        assert_eq!(summary.updated_item_count, 2);
+
+        let connection = Connection::open(&db).expect("reopen");
+        for id in ["deepseek-placeholder", "claude-sig"] {
+            let item: Value = serde_json::from_str(
+                &connection
+                    .query_row(
+                        "SELECT item_json FROM thread_items WHERE item_id = ?1",
+                        [id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(item.get("encrypted_content").is_none(), "{id} should strip foreign signature");
+        }
+        let gpt_item: Value = serde_json::from_str(
+            &connection
+                .query_row(
+                    "SELECT item_json FROM thread_items WHERE item_id = 'valid-gpt'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(gpt_item["encrypted_content"], valid_gpt);
+        let compaction_item: Value = serde_json::from_str(
+            &connection
+                .query_row(
+                    "SELECT item_json FROM thread_items WHERE item_id = 'compaction-item'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(compaction_item["encrypted_content"], "opaque-compaction");
     }
 }

@@ -89,7 +89,7 @@ async fn native_image_route_once(
             catalog_ids.push(id);
         }
     }
-    let mut accounts = host.load_routing_accounts(catalog_ids, caller.id != NATIVE_INTERNAL_CALLER && collection.image_generation_account_ids.is_empty()).await?;
+    let mut accounts = host.load_routing_accounts(catalog_ids, false).await?;
     let use_configured_main = request.responses_model.is_none()
         || !matches!(
             collection.image_generation_model.trim(),
@@ -116,9 +116,6 @@ async fn native_image_route_once(
             && !account.is_agent_identity_auth()
             && !account.requires_reauth
             && !codex_account::account_has_remote_api_auth_rejection(account)
-            && !(collection.restrict_free_accounts
-                && is_free_plan_type(account.plan_type.as_deref())
-                && !account.is_api_key_auth())
             && native_quota_allows(&collection, account)
             && native_image_source_allowed(&collection, account, selection)
             && native_image_model_allowed_for_selection(
@@ -133,6 +130,10 @@ async fn native_image_route_once(
                     && native_excluded(&rule.excluded_models, client_image_model)
             })
             && (account.is_api_key_auth()
+                || (request.responses_model.is_none()
+                    && native_image_source_model(&collection, account, selection).is_some_and(
+                        |model| crate::models::codex_local_access::is_codex_oauth_image_model(&model),
+                    ))
                 || native_image_main_model_allowed(
                     &collection,
                     key,
@@ -198,7 +199,9 @@ async fn native_image_route_once(
             )
         })?;
     check_budget_pricing(&collection, key, &image_model)?;
-    let main_model = (!account.is_api_key_auth()).then(|| {
+    let direct = request.responses_model.is_none()
+        && crate::models::codex_local_access::is_codex_oauth_image_model(&image_model);
+    let main_model = (!account.is_api_key_auth() && !direct).then(|| {
         native_image_main_model(&collection, responses_model.as_deref(), use_configured_main)
     });
     let mut route = native_route_for_reserved_account(
@@ -231,10 +234,24 @@ fn native_image_requested_model(
         .model
         .as_deref()
         .unwrap_or(&collection.image_generation_model);
+    native_image_model_for_public_name(
+        collection,
+        key,
+        requested,
+        request.responses_model.is_some() || request.model.is_none(),
+    )
+}
+
+fn native_image_model_for_public_name(
+    collection: &CodexLocalAccessCollection,
+    key: Option<&CodexLocalAccessApiKey>,
+    requested: &str,
+    unprefixed: bool,
+) -> Result<String, native_contract::ServiceError> {
     // Namespaces belong to the public top-level model. A server default or the
     // nested Responses image tool model remains an actual image model ID.
     let mut scoped_key = key.cloned();
-    if request.responses_model.is_some() || request.model.is_none() {
+    if unprefixed {
         if let Some(key) = scoped_key.as_mut() {
             key.model_prefix = None;
         }
@@ -638,7 +655,9 @@ fn native_image_source_allowed(
     account: &CodexAccount,
     model: &str,
 ) -> bool {
-    if native_is_chatgpt_plan_account(account) {
+    if native_is_chatgpt_plan_account(account)
+        || codex_account::is_workbuddy_upstream_provider(account)
+    {
         return false;
     }
     let policy = collection
@@ -681,7 +700,7 @@ fn native_image_source_model(
         Some(requested)
     };
     let actual = resolve_image_generation_source_model(account, collection, explicit)?;
-    // An OAuth source cannot serve a suffixed API-key-only model.
+    // OAuth sources execute only the exact configured native image ID.
     if !account.is_api_key_auth() && requested != actual {
         return None;
     }
@@ -719,6 +738,30 @@ mod native_image_policy_tests {
             },
         )
     }
+    #[test]
+    fn workbuddy_cannot_be_enabled_as_an_image_source() {
+        let mut account = CodexAccount::new_api_key(
+            "workbuddy-image-fixture".into(),
+            "fixture@example.invalid".into(),
+            String::new(),
+            crate::models::codex::CodexApiProviderMode::Custom,
+            Some(codex_account::WORKBUDDY_ACP_BASE_URL.into()),
+            Some("workbuddy_acp".into()),
+            Some("WorkBuddy".into()),
+            vec!["gpt-image-2.5".into()],
+        );
+        account.openai_api_key = None;
+        account.api_credential_kind = Some(codex_account::WORKBUDDY_ACP_PROVIDER_KIND.into());
+        account.api_credential_ref = Some("dummy-workbuddy-source".into());
+        let mut config = collection();
+        config.image_generation_account_ids = vec![account.id.clone()];
+        config.image_generation_account_policies.insert(
+            account.id.clone(),
+            CodexLocalAccessImageGenerationPolicy::Enabled,
+        );
+        assert!(!native_image_source_allowed(&config, &account, "gpt-image-2.5"));
+    }
+
     #[test]
     fn image_limit_is_per_account_and_recovers_when_request_drops() {
         let host = NativeHostBridge::default();

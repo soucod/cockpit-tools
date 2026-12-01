@@ -43,6 +43,9 @@ pub struct GitHubCopilotAccount {
     pub usage_updated_at: Option<i64>,
     pub created_at: i64,
     pub last_used: i64,
+    /// Last successful credential switch; absent for historical/imported accounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_switched_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +66,8 @@ pub struct GitHubCopilotAccountSummary {
 pub struct GitHubCopilotAccountIndex {
     pub version: String,
     pub accounts: Vec<GitHubCopilotAccountSummary>,
+    #[serde(skip)]
+    pub(crate) storage_revision: crate::modules::provider_account_index::Revision,
 }
 
 impl GitHubCopilotAccountIndex {
@@ -70,6 +75,7 @@ impl GitHubCopilotAccountIndex {
         Self {
             version: "1.0".to_string(),
             accounts: Vec::new(),
+            storage_revision: Default::default(),
         }
     }
 }

@@ -4,7 +4,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { codexServiceRelatedEndpointIds, codexServiceMemberAccounts, projectCodexServiceAccountDisplays } from '../utils/chatgptPlanOverview';
-import { buildCodexServiceMemberView, filterCodexServiceMemberView, needsCodexServiceMemberAuthorizationChoice } from "../utils/codexServiceMemberView";
+import { buildCodexServiceMemberView, filterCodexServiceMemberView, getCodexServiceMemberName, needsCodexServiceMemberAuthorizationChoice } from "../utils/codexServiceMemberView";
 import { buildCodexAccountPresentation } from "../presentation/platformAccountPresentation";
 import { VALID_ACCOUNTS_FILTER_VALUE } from "../utils/accountValidityFilter";
 import { resolveCodexLocalAccessInitialAccountIds, resolveCodexMemberImagePolicy } from '../utils/codexLocalAccessAccounts';
@@ -71,7 +71,7 @@ test('local gateway application selects its source and inactive member dialogs d
   }
 });
 
-function saveMembersContext(options: { mappingEnabled?: boolean; selected?: Set<string>; accounts?: Map<string, { id: string }>; bindings?: Record<string, string>; save?: (payload: any) => Promise<unknown>; prepare?: (ids: string[], bindings: Record<string, string>) => Promise<Record<string, string> | null> } = {}) {
+function saveMembersContext(options: { mappingEnabled?: boolean; selected?: Set<string>; accounts?: Map<string, { id: string }>; pausedAccountIds?: string[]; bindings?: Record<string, string>; save?: (payload: any) => Promise<unknown>; prepare?: (ids: string[], bindings: Record<string, string>) => Promise<Record<string, string> | null> } = {}) {
   const source = ts.createSourceFile('modal.tsx', readFileSync(new URL('./CodexLocalAccessModal.tsx', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   let callback: ts.Expression | undefined;
   const visit = (node: ts.Node) => {
@@ -87,7 +87,7 @@ function saveMembersContext(options: { mappingEnabled?: boolean; selected?: Set<
   let pending = false;
   const memberSaveInFlight = { current: false }, memberSaveEpoch = { current: 0 };
   const saved: any[] = [];
-  const collection = { accountIds: ['chatgpt_plan_grant', 'other'], pausedAccountIds: [] as string[] };
+  const collection = { accountIds: ['chatgpt_plan_grant', 'other'], pausedAccountIds: options.pausedAccountIds ?? [] };
   const expression = ts.transpileModule(`(${callback.getText(source)})`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   const action = vm.runInNewContext(expression, {
     accountsLoaded: true, selected, localAccessAccountById: accounts, collection,
@@ -123,6 +123,41 @@ test('saving waits for official endpoint metadata instead of dropping persisted 
   assert.equal(h.saved[0].imageGenerationAccountPolicies.chatgpt_plan_grant, 'disabled');
 });
 
+test('an API Key selection survives a stale roster and saves once the imported account is available', async () => {
+  const selected = new Set(['new-key']);
+  const accounts = new Map<string, { id: string }>();
+  const h = saveMembersContext({ selected, accounts });
+  await h.action();
+  assert.equal(h.error(), 'codex.localAccess.noEligibleAccountsSelected');
+  assert.equal(h.saved.length, 0);
+  assert.equal(h.closed(), false);
+  assert.deepEqual([...selected], ['new-key']);
+
+  accounts.set('new-key', { id: 'new-key' });
+  await h.action();
+  assert.equal(h.error(), '');
+  assert.equal(h.closed(), true);
+  assert.deepEqual(Array.from(h.saved[0].accountIds), ['new-key']);
+
+  const cleared = saveMembersContext({ selected: new Set(), accounts });
+  await cleared.action();
+  assert.equal(cleared.closed(), true);
+  assert.deepEqual(Array.from(cleared.saved[0].accountIds), []);
+});
+
+test('saving a new member keeps the persisted paused authorization when its metadata is absent', async () => {
+  const h = saveMembersContext({
+    selected: new Set(['chatgpt_plan_grant', 'other', 'new-key']),
+    accounts: new Map([['other', { id: 'other' }], ['new-key', { id: 'new-key' }]]),
+    pausedAccountIds: ['chatgpt_plan_grant'],
+  });
+  await h.action();
+  assert.equal(h.error(), '');
+  assert.equal(h.closed(), true);
+  assert.deepEqual(Array.from(h.saved[0].accountIds), ['chatgpt_plan_grant', 'other', 'new-key']);
+  assert.equal('chatgpt_plan_grant' in h.saved[0].imageGenerationAccountPolicies, false);
+});
+
 
 test('the production picker rebuilds source filters instead of losing healthy official rows to source OAuth failures', () => {
   const file = ts.createSourceFile('modal.tsx', readFileSync(new URL('./CodexLocalAccessModal.tsx', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -141,13 +176,13 @@ test('the production picker rebuilds source filters instead of losing healthy of
   const serviceMemberView = buildCodexServiceMemberView({ accounts: localAccessAccounts, sourceAccounts: [source, endpoint],
     groups: [{ id: 'work', name: 'Work', accountIds: [source.id] } as any], memberIds: [endpoint.id] });
   const run = vm.runInNewContext(code, { memberView: { accounts: [], activeGroupId: 'work', compareAccounts: () => 0 },
-    serviceMemberView, filterCodexServiceMemberView, buildCodexAccountPresentation, t: (key: string) => key,
-    memberSearchQuery: '', memberFilterTypes: ['TEAM', VALID_ACCOUNTS_FILTER_VALUE], memberTagFilter: [], memberGroupFilter: ['work'] });
+    serviceMemberView, filterCodexServiceMemberView, buildCodexAccountPresentation, getCodexServiceMemberName, t: (key: string) => key,
+    memberSearchQuery: 'original account', memberFilterTypes: ['TEAM', VALID_ACCOUNTS_FILTER_VALUE], memberTagFilter: [], memberGroupFilter: ['work'] });
   const rows = run();
   assert.equal(rows.length, 1);
   assert.equal(rows[0].account_name, 'Original account');
   assert.equal(rows[0].id, endpoint.id);
-  const selected = resolveCodexLocalAccessInitialAccountIds([endpoint.id], localAccessAccounts, true, true);
+  const selected = resolveCodexLocalAccessInitialAccountIds([endpoint.id], localAccessAccounts, true);
   assert.equal(selected.includes(rows[0].id), true);
   assert.equal(resolveCodexMemberImagePolicy(rows[0], 'enabled'), 'disabled');
   const h = saveMembersContext();
@@ -173,7 +208,6 @@ function productionAction(path: string, name: string, context: Record<string, un
 }
 
 test('production member selection unchecks both legacy channels without losing unrelated draft members', async () => {
-  const { codexServiceRelatedEndpointIds, toggleCodexServiceDisplaySelection } = await import('../utils/chatgptPlanOverview');
   const source = { id: 'source', email: 'a@example.com' } as CodexAccount;
   const official = { id: 'chatgpt_plan_grant', api_provider_id: 'cockpit_chatgpt_plan', auth_mode: 'apikey' } as CodexAccount;
   const grant = { id: 'grant', source_account_id: source.id, source_binding_valid: true } as ChatGptPlanAccount;
@@ -186,7 +220,8 @@ test('production member selection unchecks both legacy channels without losing u
     collection: { accountIds: [source.id, official.id] }, restrictFreeAccounts: false,
     isCodexLocalAccessEligibleAccount: () => true,
     isMemberRowSelected: (account: CodexAccount) => codexServiceRelatedEndpointIds(account, accounts).some((id) => context.selected.has(id)),
-    toggleCodexServiceDisplaySelection, needsCodexServiceMemberAuthorizationChoice, setMembersDraftDirty() {},
+    memberEndpointIds: (account: CodexAccount) => codexServiceRelatedEndpointIds(account, accounts),
+    needsCodexServiceMemberAuthorizationChoice, setMembersDraftDirty() {},
     addMemberRows: async (rows: CodexAccount[]) => rows.map((account) => account.id),
     setSelected: (update: (selected: Set<string>) => Set<string>) => { context.selected = update(context.selected); },
   };

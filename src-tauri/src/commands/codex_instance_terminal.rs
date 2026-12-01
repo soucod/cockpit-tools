@@ -1,11 +1,18 @@
 //! Terminal launch plans shared by Codex command previews and execution.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct CodexTerminalLaunchPlan {
-    pub(super) program: String,
-    pub(super) args: Vec<String>,
+pub(crate) struct CodexTerminalLaunchPlan {
+    pub(crate) program: String,
+    pub(crate) args: Vec<String>,
     pub(super) display_command: String,
     pub(super) terminal_name: String,
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn macos_loopback_bypass_prefix() -> String {
+    let loopback = crate::modules::codex_protocol::merge_local_no_proxy("");
+    let entries = format!(r#""${{NO_PROXY:+$NO_PROXY,}}${{no_proxy:+$no_proxy,}}{loopback}""#);
+    format!("NO_PROXY={entries} no_proxy={entries} ")
 }
 
 fn escape_applescript(value: &str) -> String {
@@ -49,6 +56,62 @@ fn windows_terminal_available_on_paths(path: Option<std::ffi::OsString>) -> bool
         let _ = path;
         false
     }
+}
+
+fn resolve_windows_pwsh_executable(
+    path: Option<std::ffi::OsString>,
+    local_app_data: Option<std::ffi::OsString>,
+    program_files: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    if let Some(candidate) =
+        std::env::split_paths(path.as_deref().unwrap_or_else(|| std::ffi::OsStr::new("")))
+            .map(|dir| dir.join("pwsh.exe"))
+            .find(|candidate| candidate.is_file())
+    {
+        return Some(candidate);
+    }
+    if let Some(root) = local_app_data.as_deref() {
+        let candidate = std::path::Path::new(root)
+            .join("Microsoft")
+            .join("WindowsApps")
+            .join("pwsh.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(root) = program_files.as_deref() {
+        let candidate = std::path::Path::new(root)
+            .join("PowerShell")
+            .join("7")
+            .join("pwsh.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub(crate) fn windows_pwsh_executable() -> Option<std::path::PathBuf> {
+    resolve_windows_pwsh_executable(
+        std::env::var_os("PATH"),
+        std::env::var_os("LOCALAPPDATA"),
+        std::env::var_os("ProgramFiles"),
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_pwsh_available() -> bool {
+    windows_pwsh_executable().is_some()
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_powershell_program(program: &str) -> bool {
+    let name = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    matches!(name.as_str(), "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe")
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -128,11 +191,18 @@ fn build_windows_codex_terminal_launch_plan_with_availability(
             "PowerShell",
         )
     };
+    let program = if normalized == "pwsh" {
+        windows_pwsh_executable()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| program.to_string())
+    } else {
+        program.to_string()
+    };
     let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
 
     CodexTerminalLaunchPlan {
-        program: program.to_string(),
-        display_command: format_terminal_display_command(program, &args),
+        display_command: format_terminal_display_command(&program, &args),
+        program,
         args,
         terminal_name: terminal_name.to_string(),
     }
@@ -226,10 +296,11 @@ fn build_linux_codex_terminal_launch_plan(
         normalized
     };
     let shell_command = format!("{}; exec bash", command);
-    let args = if program.eq_ignore_ascii_case("gnome-terminal") {
-        vec!["--", "bash", "-lc", shell_command.as_str()]
-    } else {
-        vec!["-e", "bash", "-lc", shell_command.as_str()]
+    let args = match program {
+        "gnome-terminal" => vec!["--", "bash", "-lc", shell_command.as_str()],
+        "kitty" => vec!["bash", "-lc", shell_command.as_str()],
+        "xfce4-terminal" => vec!["-x", "bash", "-lc", shell_command.as_str()],
+        _ => vec!["-e", "bash", "-lc", shell_command.as_str()],
     };
     let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
     let terminal_name = if use_system_terminal {
@@ -246,7 +317,7 @@ fn build_linux_codex_terminal_launch_plan(
     }
 }
 
-pub(super) fn build_codex_terminal_launch_plan(
+pub(crate) fn build_codex_terminal_launch_plan(
     command: &str,
     terminal: &str,
 ) -> Result<CodexTerminalLaunchPlan, String> {
@@ -269,9 +340,150 @@ pub(super) fn build_codex_terminal_launch_plan(
     Err("Codex CLI 终端执行仅支持 macOS、Windows 和 Linux".to_string())
 }
 
+pub(super) fn execute_codex_terminal_command(
+    command: &str,
+    terminal: &str,
+) -> Result<String, String> {
+    use std::process::Command;
+
+    let plan = build_codex_terminal_launch_plan(command, terminal)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let output = crate::modules::process_timeout::output_with_timeout(
+            Command::new(&plan.program).args(&plan.args),
+            std::time::Duration::from_secs(10),
+        )
+        .map_err(|e| format!("打开终端失败 ({}): {}", plan.terminal_name, e))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("终端执行失败: {}", stderr.trim()));
+        }
+        return Ok(format!("已在 {} 执行 Codex CLI 命令", plan.terminal_name));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let flags = if is_powershell_program(&plan.program) {
+            0x00000010 // The user selected an interactive PowerShell window.
+        } else {
+            0x08000000
+        };
+        let child = Command::new(&plan.program)
+            .args(&plan.args)
+            .creation_flags(flags)
+            .spawn()
+            .map_err(|e| format!("打开终端失败 ({}): {}", plan.terminal_name, e))?;
+        drop(child);
+        return Ok(format!("已在 {} 执行 Codex CLI 命令", plan.terminal_name));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let shell_command = format!("{}; exec bash", command);
+        let use_system_terminal = terminal.is_empty() || terminal.eq_ignore_ascii_case("system");
+        let launch_result = Command::new(&plan.program)
+            .args(&plan.args)
+            .spawn()
+            .or_else(|_| {
+                if use_system_terminal {
+                    Command::new("gnome-terminal")
+                        .args(["--", "bash", "-lc", &shell_command])
+                        .spawn()
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "指定终端未找到",
+                    ))
+                }
+            })
+            .or_else(|_| {
+                if use_system_terminal {
+                    Command::new("konsole")
+                        .args(["-e", "bash", "-lc", &shell_command])
+                        .spawn()
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "指定终端未找到",
+                    ))
+                }
+            })
+            .or_else(|_| Command::new("sh").args(["-lc", command]).spawn());
+
+        let mut child =
+            launch_result.map_err(|error| format!("执行 Codex CLI 命令失败: {}", error))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return Ok(format!("已在 {} 执行 Codex CLI 命令", plan.terminal_name));
+    }
+
+    #[allow(unreachable_code)]
+    Err("Codex CLI 终端执行仅支持 macOS、Windows 和 Linux".to_string())
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn powershell_cli_script(setup: &[String], binary: &str, script: &str) -> String {
+    use super::powershell_quote;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::path::Path;
+    let mut commands = setup.to_vec();
+    if let Some(dir) = Path::new(binary).parent().filter(|dir| dir.is_absolute()) {
+        commands.push(format!(
+            "$env:Path = {} + ';' + $env:Path",
+            powershell_quote(&dir.to_string_lossy())
+        ));
+    }
+    commands.push(script.to_owned());
+    let encoded = STANDARD.encode(
+        commands
+            .join("\n")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    );
+    format!("powershell -NoProfile -EncodedCommand {encoded}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_codex_cli_preserves_shell_proxy_exceptions_and_bypasses_loopback() {
+        let command = format!("{} /usr/bin/env", macos_loopback_bypass_prefix());
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &command])
+            .env_clear()
+            .env("NO_PROXY", "upper.example")
+            .env("no_proxy", "lower.example")
+            .env("HTTPS_PROXY", "http://proxy.example:8080")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        for name in ["NO_PROXY=", "no_proxy="] {
+            let entries = stdout
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .unwrap();
+            for host in [
+                "upper.example",
+                "lower.example",
+                "localhost",
+                "127.0.0.1",
+                "::1",
+            ] {
+                assert!(entries.split(',').any(|entry| entry == host));
+            }
+        }
+        assert!(stdout
+            .lines()
+            .any(|line| line == "HTTPS_PROXY=http://proxy.example:8080"));
+    }
 
     #[test]
     fn windows_system_terminal_falls_back_to_powershell_when_wt_is_unavailable() {
@@ -308,7 +520,8 @@ mod tests {
         assert_eq!(legacy_powershell.terminal_name, "PowerShell");
 
         let pwsh = build_windows_codex_terminal_launch_plan("codex", "pwsh");
-        assert_eq!(pwsh.program, "pwsh");
+        assert!(pwsh.program.to_ascii_lowercase().contains("pwsh"));
+        assert_eq!(pwsh.terminal_name, "PowerShell Core");
         assert_eq!(pwsh.args, ["-NoExit", "-Command", "codex"]);
 
         let windows_terminal = build_windows_codex_terminal_launch_plan("codex", "wt");
@@ -481,5 +694,30 @@ mod tests {
             !windows_terminal_available_on_paths(None),
             "missing PATH should never report Windows Terminal available"
         );
+    }
+
+    #[test]
+    fn powershell_program_detection_accepts_resolved_pwsh_paths() {
+        assert!(is_powershell_program("pwsh"));
+        assert!(is_powershell_program("PowerShell"));
+        assert!(is_powershell_program(r"C:\Program Files\PowerShell\7\pwsh.exe"));
+        assert!(!is_powershell_program("cmd.exe"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn pwsh_resolver_finds_store_execution_alias_outside_path() {
+        let root =
+            std::env::temp_dir().join(format!("cockpit-pwsh-probe-{}", uuid::Uuid::new_v4()));
+        let windows_apps = root.join("Microsoft").join("WindowsApps");
+        std::fs::create_dir_all(&windows_apps).expect("create temp dir");
+        let pwsh = windows_apps.join("pwsh.exe");
+        std::fs::write(&pwsh, b"").expect("create pwsh probe");
+
+        let found =
+            resolve_windows_pwsh_executable(None, Some(root.clone().into_os_string()), None);
+
+        assert_eq!(found.as_deref(), Some(pwsh.as_path()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

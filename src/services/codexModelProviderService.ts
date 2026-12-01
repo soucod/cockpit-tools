@@ -1,5 +1,6 @@
 import { resolveCodexProviderCapabilityProfile } from "../utils/codexProviderGateway";
-import { isOpenAIOfficialUsageUrl, OPENAI_OFFICIAL_USAGE_BASE_URL, resolveAccountUsageBaseUrl } from '../utils/openaiOfficialUsage';
+import { normalizeCustomProviderUsage, type CustomProviderUsage } from '../utils/codexCustomProviderUsage';
+import { openAIUsageBinding, isOpenAIOfficialUsageUrl, OPENAI_OFFICIAL_USAGE_BASE_URL, resolveAccountUsageBaseUrl } from '../utils/openaiOfficialUsage';
 import { invoke } from '@tauri-apps/api/core';
 import type { CodexAccount } from '../types/codex';
 import type {
@@ -12,7 +13,9 @@ import {
   DEEPSEEK_API_PROVIDER_ID,
   DEEPSEEK_CODEX_MODEL_CATALOG,
   DEEPSEEK_CODEX_VISION_MODEL_CATALOG,
+  OPENCODE_GO_API_PROVIDER_ID,
   findCodexApiProviderPresetById,
+  opencodeGoCatalog,
   resolveCodexApiProviderPresetId,
 } from '../utils/codexProviderPresets';
 import {
@@ -27,11 +30,15 @@ import {
 import { moveCodexProviderApiKey } from '../utils/codexModelProviderApiKeyMove';
 import { migrateCodexModelProviderVisionCapabilities } from '../utils/codexModelProviderVisionMigration';
 import { cloneCodexProviderModelConfig, type CodexProviderModelConfig } from '../utils/codexModelProviderKeyConfig';
+import type { CodexModelProviderReference } from '../utils/codexModelProviderAccountSync';
 
 export interface CodexModelProviderApiKey extends CodexProviderModelConfig {
   id: string;
   name: string;
   apiKey: string;
+  /** OpenAI organization usage only; excluded from client/account credential snapshots. */
+  usageApiKey?: string;
+  usageKeyVersion?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -42,7 +49,9 @@ export interface CodexModelProvider {
   baseUrl: string;
   sourceTag?: string;
   integrationType?: 'sub2api' | 'new_api';
+  customUsage?: CustomProviderUsage;
   modelCatalog?: string[];
+  opencodeGoCatalogVersion?: number;
   modelContextWindows?: Record<string, number>;
   supportsVision?: boolean;
   modelCapabilities?: Record<string, { supportsVision?: boolean }>;
@@ -72,6 +81,7 @@ interface UpsertFromCredentialInput {
   providerName?: string | null;
   apiBaseUrl: string;
   apiKey: string;
+  usageApiKey?: string;
   apiKeyName?: string | null;
   sourceTag?: string | null;
   modelCatalog?: string[];
@@ -341,6 +351,33 @@ function presetModelCatalogForBaseUrl(baseUrl: string): string[] | undefined {
   );
 }
 
+function upgradeOpenCodeGoCatalog(provider: CodexModelProvider): boolean {
+  if (resolveCodexApiProviderPresetId(provider.baseUrl) !== OPENCODE_GO_API_PROVIDER_ID
+    || (provider.opencodeGoCatalogVersion ?? 0) >= opencodeGoCatalog.version) return false;
+
+  const { legacyModels, imageModel, version } = opencodeGoCatalog;
+  const upgrade = (config: CodexProviderModelConfig, inheritedCatalog?: string[]) => {
+    if (config.modelCatalog?.length === legacyModels.length
+      && config.modelCatalog.every((model, index) => model === legacyModels[index])) {
+      config.modelCatalog = [...config.modelCatalog, imageModel];
+    }
+    const catalog = config.modelCatalog ?? inheritedCatalog;
+    if (catalog?.some((model) => model.toLowerCase() === imageModel)
+      && !Object.keys(config.modelCapabilities ?? {}).some((model) => model.toLowerCase() === imageModel)) {
+      config.modelCapabilities = { ...config.modelCapabilities, [imageModel]: { supportsVision: true } };
+    }
+  };
+  upgrade(provider);
+  for (const key of provider.apiKeys) {
+    if (key.modelCatalog !== undefined || key.modelCapabilities !== undefined) {
+      upgrade(key, provider.modelCatalog);
+    }
+  }
+  provider.wireApi ??= 'chat_completions';
+  provider.opencodeGoCatalogVersion = version;
+  return true;
+}
+
 export function normalizeCodexModelProviderBaseUrl(value: string): string | null {
   const trimmed = value.trim();
   if (!trimmed) return null;
@@ -348,7 +385,7 @@ export function normalizeCodexModelProviderBaseUrl(value: string): string | null
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '').toLowerCase();
+    return `${parsed.origin.toLowerCase()}${parsed.pathname.replace(/\/+$/, '')}`;
   } catch {
     return null;
   }
@@ -378,6 +415,7 @@ function deriveProviderNameFromBaseUrl(baseUrl: string): string {
 function cloneProviders(providers: CodexModelProvider[]): CodexModelProvider[] {
   return providers.map((provider) => ({
     ...provider,
+    customUsage: normalizeCustomProviderUsage(provider.customUsage),
     modelCapabilities: provider.modelCapabilities
       ? Object.fromEntries(
           Object.entries(provider.modelCapabilities).map(([model, capability]) => [
@@ -415,6 +453,8 @@ function toValidApiKeys(value: unknown, now: number): CodexModelProviderApiKey[]
       id: String((item as { id?: unknown }).id ?? createApiKeyId()),
       name: sanitizeName(String((item as { name?: unknown }).name ?? '')),
       apiKey: rawKey,
+      usageApiKey: typeof (item as CodexModelProviderApiKey).usageApiKey === 'string' ? sanitizeApiKey((item as CodexModelProviderApiKey).usageApiKey!) || undefined : undefined,
+      usageKeyVersion: typeof (item as CodexModelProviderApiKey).usageKeyVersion === 'number' ? (item as CodexModelProviderApiKey).usageKeyVersion : undefined,
       ...normalizeApiKeyModelConfig(item as CodexProviderModelConfig),
       createdAt: Number((item as { createdAt?: unknown }).createdAt ?? now),
       updatedAt: Number((item as { updatedAt?: unknown }).updatedAt ?? now),
@@ -448,9 +488,12 @@ function toValidProviderList(raw: unknown): CodexModelProvider[] {
       integrationType: normalizeIntegrationType(
         (item as { integrationType?: unknown }).integrationType,
       ),
+      customUsage: normalizeCustomProviderUsage(item.customUsage),
       modelCatalog:
         normalizeModelCatalog((item as { modelCatalog?: unknown }).modelCatalog) ??
         presetModelCatalogForBaseUrl(baseUrl),
+      opencodeGoCatalogVersion: typeof item.opencodeGoCatalogVersion === 'number'
+        ? item.opencodeGoCatalogVersion : undefined,
       modelContextWindows: normalizeModelContextWindows(
         (item as { modelContextWindows?: unknown }).modelContextWindows,
         normalizeModelCatalog((item as { modelCatalog?: unknown }).modelCatalog) ??
@@ -545,10 +588,12 @@ async function ensureProvidersLoaded(): Promise<CodexModelProvider[]> {
   const migration = migrateApiKeyFunProvider(loaded);
   loaded = migration.providers;
   let migratedDeepSeek = false;
+  let migratedOpenCodeGo = false;
   let migratedVisionCapabilities = false;
   for (const provider of loaded) {
     if (provider.deletedAt) continue;
     migratedDeepSeek = enforceDeepSeekProvider(provider) || migratedDeepSeek;
+    migratedOpenCodeGo = upgradeOpenCodeGoCatalog(provider) || migratedOpenCodeGo;
     if (migrateCodexModelProviderVisionCapabilities(provider)) {
       provider.updatedAt = Date.now();
       migratedVisionCapabilities = true;
@@ -558,6 +603,7 @@ async function ensureProvidersLoaded(): Promise<CodexModelProvider[]> {
     loaded.length !== loadedProviders.length ||
     migration.changed ||
     migratedDeepSeek ||
+    migratedOpenCodeGo ||
     migratedVisionCapabilities ||
     loadResult.removedImageGenerationSetting ||
     loadResult.migratedSupportsWebsockets
@@ -713,9 +759,11 @@ export const createCodexModelProvider = serializedProviderMutation(async functio
   supportsWebsockets?: boolean;
   enableModePreference?: CodexProviderEnableModePreference;
   integrationType?: 'sub2api' | 'new_api';
+  customUsage?: CustomProviderUsage;
   boundOauthAccountId?: string | null;
   initialApiKey?: string;
   initialApiKeyName?: string;
+  initialUsageApiKey?: string;
 }): Promise<CodexModelProvider> {
   const name = sanitizeName(input.name);
   const baseUrl = normalizeBaseUrlForStore(input.baseUrl);
@@ -734,6 +782,7 @@ export const createCodexModelProvider = serializedProviderMutation(async functio
     baseUrl,
     sourceTag: sanitizeName(input.sourceTag ?? '') || undefined,
     integrationType: normalizeIntegrationType(input.integrationType),
+    customUsage: normalizeCustomProviderUsage(input.customUsage),
     modelCatalog:
       normalizeModelCatalog(input.modelCatalog) ??
       presetModelCatalogForBaseUrl(baseUrl),
@@ -761,6 +810,10 @@ export const createCodexModelProvider = serializedProviderMutation(async functio
   enforceDeepSeekProvider(provider);
   if (input.initialApiKey) {
     ensureApiKeyOnProvider(provider, input.initialApiKey, input.initialApiKeyName);
+    if (input.initialUsageApiKey?.trim() && isOpenAIOfficialUsageUrl(baseUrl)) {
+      provider.apiKeys[0].usageApiKey = input.initialUsageApiKey.trim();
+      provider.apiKeys[0].usageKeyVersion = 1;
+    }
   }
   providers.push(provider);
   await writeProviders(providers);
@@ -786,6 +839,7 @@ export const updateCodexModelProvider = serializedProviderMutation(async functio
     supportsWebsockets?: boolean;
     enableModePreference?: CodexProviderEnableModePreference | null;
     integrationType?: 'sub2api' | 'new_api' | null;
+    customUsage?: CustomProviderUsage | null;
     boundOauthAccountId?: string | null;
     keyModelConfig?: { apiKeyId: string; config: CodexProviderModelConfig };
   },
@@ -887,6 +941,9 @@ export const updateCodexModelProvider = serializedProviderMutation(async functio
   if (patch.integrationType !== undefined) {
     provider.integrationType = normalizeIntegrationType(patch.integrationType);
   }
+  if (patch.customUsage !== undefined) {
+    provider.customUsage = normalizeCustomProviderUsage(patch.customUsage);
+  }
   if (patch.boundOauthAccountId !== undefined) {
     provider.boundOauthAccountId =
       patch.boundOauthAccountId === null
@@ -907,11 +964,17 @@ export const addApiKeyToCodexModelProvider = serializedProviderMutation(async fu
   providerId: string,
   apiKey: string,
   apiKeyName?: string,
+  usageApiKey?: string,
 ): Promise<CodexModelProvider> {
   const providers = await ensureProvidersLoaded();
   const provider = providers.find((item) => item.id === providerId);
   if (!provider || provider.deletedAt) throw new Error('PROVIDER_NOT_FOUND');
   ensureApiKeyOnProvider(provider, apiKey, apiKeyName);
+  if (usageApiKey?.trim() && isOpenAIOfficialUsageUrl(provider.baseUrl)) {
+    const key = provider.apiKeys.find(item => item.apiKey.trim() === apiKey.trim())!;
+    key.usageApiKey = usageApiKey.trim();
+    key.usageKeyVersion = (key.usageKeyVersion ?? 0) + 1;
+  }
   await allowExplicitApiKey(provider, apiKey);
   provider.updatedAt = Date.now();
   await writeProviders(providers);
@@ -1033,6 +1096,7 @@ export interface CodexModelProviderChatTestRecord {
   reply?: string | null;
   error?: string | null;
   durationMs?: number | null;
+  firstTextMs?: number | null;
   timestamp: number;
 }
 
@@ -1041,6 +1105,15 @@ export interface CodexModelProviderChatTestBatchResult {
   records: CodexModelProviderChatTestRecord[];
   successCount: number;
   failureCount: number;
+}
+
+export function compareCodexModelProviderChatTestRecords(
+  left: CodexModelProviderChatTestRecord,
+  right: CodexModelProviderChatTestRecord,
+): number {
+  if (left.success !== right.success) return left.success ? -1 : 1;
+  if (!left.success) return 0;
+  return (left.durationMs ?? Number.MAX_SAFE_INTEGER) - (right.durationMs ?? Number.MAX_SAFE_INTEGER);
 }
 
 export interface CodexModelProviderChatTestProgressPayload {
@@ -1078,13 +1151,50 @@ export async function cancelCodexModelProviderChatTest(runId: string): Promise<b
   return await invoke('codex_cancel_model_provider_chat_test', { runId });
 }
 
+const officialUsageQueries = new Map<string, Promise<CodexModelProviderUsageSummary>>();
+
 export async function queryCodexModelProviderUsage(input: {
   baseUrl: string;
   apiKey: string;
+  accountId?: string;
+  usageApiKey?: string;
   integrationType?: 'sub2api' | 'new_api' | null;
+  customUsage?: CustomProviderUsage;
 }): Promise<CodexModelProviderUsageSummary> {
-  return await queryModelProviderUsage(input);
+  if (!isOpenAIOfficialUsageUrl(input.baseUrl)) {
+    return queryModelProviderUsage({ ...input, respectRelayBalanceSwitch: true });
+  }
+  if (!input.usageApiKey?.trim()) throw new Error('OPENAI_USAGE_NOT_CONFIGURED');
+  const id = JSON.stringify([input.usageApiKey.trim(), input.accountId]);
+  const existing = officialUsageQueries.get(id);
+  if (existing) return await existing;
+  const pending = queryModelProviderUsage(input);
+  officialUsageQueries.set(id, pending);
+  try { return await pending; }
+  finally { if (officialUsageQueries.get(id) === pending) officialUsageQueries.delete(id); }
 }
+
+export const OPENAI_USAGE_CONFIG_CHANGED_EVENT = 'codex-openai-usage-config-changed';
+
+/** Query settings are account-specific; ordinary model edits never overwrite them. */
+export const updateCodexOpenAIUsageKey = serializedProviderMutation(async function (
+  providerId: string, apiKeyId: string, usageApiKey: string,
+  expected: { apiKey: string; usageApiKey?: string },
+): Promise<CodexModelProvider> {
+  const providers = await ensureProvidersLoaded();
+  const provider = providers.find(item => item.id === providerId && !item.deletedAt);
+  const key = provider?.apiKeys.find(item => item.id === apiKeyId);
+  if (!provider || !key || !isOpenAIOfficialUsageUrl(provider.baseUrl) ||
+      key.apiKey !== expected.apiKey || (key.usageApiKey ?? '') !== (expected.usageApiKey ?? '')) {
+    throw new Error('OPENAI_USAGE_CONFIG_CHANGED');
+  }
+  key.usageApiKey = sanitizeApiKey(usageApiKey) || undefined;
+  key.usageKeyVersion = (key.usageKeyVersion ?? 0) + 1;
+  key.updatedAt = provider.updatedAt = Date.now();
+  await writeProviders(providers);
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(OPENAI_USAGE_CONFIG_CHANGED_EVENT, { detail: { providerId, apiKeyId, binding: openAIUsageBinding(providerId, apiKeyId, key.usageKeyVersion) } }));
+  return cloneProviders([provider])[0];
+});
 
 export async function saveCodexModelProviderDetectedIntegrationType(
   providerId: string,
@@ -1169,6 +1279,10 @@ export const upsertCodexModelProviderFromCredential = serializedProviderMutation
   await allowExplicitApiKey(provider, apiKey);
   provider.baseUrl = apiBaseUrl;
   const key = provider.apiKeys.find((item) => sanitizeApiKey(item.apiKey) === apiKey)!;
+  if (input.usageApiKey !== undefined && isOpenAIOfficialUsageUrl(apiBaseUrl)) {
+    key.usageApiKey = sanitizeApiKey(input.usageApiKey) || undefined;
+    key.usageKeyVersion = (key.usageKeyVersion ?? 0) + 1;
+  }
   Object.assign(key, normalizeApiKeyModelConfig(input));
   key.updatedAt = Date.now();
   if (input.website !== undefined) {
@@ -1197,20 +1311,24 @@ export const upsertCodexModelProviderFromCredential = serializedProviderMutation
   return { ...provider, apiKeys: provider.apiKeys.map((item) => ({ ...item, ...cloneCodexProviderModelConfig(item) })) };
 });
 
-function normalizeOptionalForCompare(value?: string | null): string {
-  return value?.trim().toLowerCase() ?? '';
+export function findCodexModelProviderAccountIds(
+  providers: CodexModelProviderReference[],
+  accounts: CodexAccount[],
+): string[] {
+  const providerIds = new Set(providers.map(provider => provider.id.trim()).filter(Boolean));
+  const baseUrls = new Set(providers.map(provider => normalizeCodexModelProviderBaseUrl(provider.baseUrl))
+    .filter(url => url !== null));
+  return accounts.filter(account => {
+    if ((account.auth_mode ?? '').trim().toLowerCase() !== 'apikey') return false;
+    if (providerIds.has(account.api_provider_id?.trim() ?? '')) return true;
+    const baseUrl = normalizeCodexModelProviderBaseUrl(resolveAccountUsageBaseUrl(account));
+    return baseUrl !== null && baseUrls.has(baseUrl);
+  }).map(account => account.id);
 }
 
 export function countCodexModelProviderReferences(
   provider: CodexModelProvider,
   accounts: CodexAccount[],
 ): number {
-  const normalizedBaseUrl = normalizeCodexModelProviderBaseUrl(provider.baseUrl);
-  if (!normalizedBaseUrl) return 0;
-  return accounts.filter((account) => {
-    if ((account.auth_mode ?? '').toLowerCase() !== 'apikey') return false;
-    const accountBaseUrl = normalizeCodexModelProviderBaseUrl(resolveAccountUsageBaseUrl(account));
-    if (!accountBaseUrl || accountBaseUrl !== normalizedBaseUrl) return false;
-    return normalizeOptionalForCompare(account.openai_api_key).length > 0;
-  }).length;
+  return findCodexModelProviderAccountIds([provider], accounts).length;
 }

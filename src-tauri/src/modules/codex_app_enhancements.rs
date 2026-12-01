@@ -3,6 +3,7 @@
 
 mod fast;
 mod browser_preload;
+mod rspack_speed_assets;
 
 use crate::modules::{app_lifecycle, codex_account, config, logger};
 use serde::Deserialize;
@@ -72,13 +73,16 @@ pub fn stop_all() {
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Profile {
     native_fast: bool,
+    native_predictions: bool,
     api_key_auth_verified: bool,
     quota_compat: bool,
+    managed_api_quota: bool,
+    speed_assets: Option<Arc<rspack_speed_assets::Assets>>,
 }
 
 impl Profile {
     fn active(&self) -> bool {
-        self.native_fast || self.quota_compat
+        self.native_fast || self.quota_compat || self.managed_api_quota || self.native_predictions
     }
 }
 
@@ -90,6 +94,8 @@ fn profile_from_values(
     doc: &toml_edit::Document,
     auth: &Value,
     cfg: &config::UserConfig,
+    managed_oauth_api: bool,
+    verify_api_service: impl FnOnce(&str, &str, &str) -> bool,
 ) -> Profile {
     let selected = doc
         .get("profile")
@@ -134,18 +140,35 @@ fn profile_from_values(
                 && url.fragment().is_none()
         })
     });
+    let native_predictions = cfg.codex_app_native_predictions_enabled
+        && valid_api_base
+        && (api_key_auth_verified
+            || requires_auth == Some(true)
+                && oauth
+                && custom_api
+                && provider
+                    .and_then(|provider| provider.get("wire_api"))
+                    .and_then(|item| item.as_str())
+                    == Some("responses")
+                && base.zip(bearer).is_some_and(|(base, bearer)| {
+                    verify_api_service(provider_id, base, bearer)
+                }));
+    let mixed_api = oauth && custom_api;
     Profile {
         native_fast: api_key_auth_verified,
+        native_predictions,
         api_key_auth_verified,
-        quota_compat: cfg.codex_app_api_quota_compat_enabled
+        quota_compat: mixed_api
+            && !managed_oauth_api
             && requires_auth == Some(true)
-            && oauth
-            && custom_api
-            && valid_api_base,
+            && valid_api_base
+            && cfg.codex_app_api_quota_compat_enabled,
+        managed_api_quota: mixed_api && managed_oauth_api,
+        speed_assets: None,
     }
 }
 
-fn read_profile(profile: &Path) -> Result<Profile, ()> {
+fn read_profile(profile: &Path, api_service: bool) -> Result<Profile, ()> {
     let cfg = config::get_user_config();
     let text = std::fs::read_to_string(profile.join("config.toml")).map_err(|_| ())?;
     let doc = crate::modules::codex_config_format::read_codex_config_doc_from_str(&text)
@@ -154,18 +177,34 @@ fn read_profile(profile: &Path) -> Result<Profile, ()> {
     let auth = codex_account::read_configured_codex_auth_value(profile)
         .map_err(|_| ())?
         .unwrap_or(Value::Null);
-    Ok(profile_from_values(&doc, &auth, &cfg))
+    let managed_oauth_api = !api_service && codex_account::has_managed_oauth_api_projection(profile);
+    Ok(profile_from_values(
+        &doc,
+        &auth,
+        &cfg,
+        managed_oauth_api,
+        |provider, base, bearer| {
+            api_service
+                && super::codex_local_access::bound_oauth_prediction_route_matches(provider, base, bearer)
+        },
+    ))
 }
 
 pub(crate) fn native_fast_enabled_for_profile(profile: &Path) -> bool {
-    read_profile(profile).is_ok_and(|profile| profile.native_fast)
+    read_profile(profile, false).is_ok_and(|profile| profile.native_fast)
 }
 
-pub(crate) fn prepare_native_fast_for_profile(base_dir: &Path) -> Result<(), String> {
+pub(crate) fn prepare_native_fast_for_profile(base_dir: &Path, desktop: bool) -> Result<(), String> {
     if !native_fast_enabled_for_profile(base_dir) {
         return Ok(());
     }
-    enable_native_fast_feature(base_dir)
+    enable_native_fast_feature(base_dir)?;
+    if desktop {
+        // Prepare while the launch worker is still outside the client startup
+        // window. The renderer only reads the small set of candidate modules.
+        let _ = rspack_speed_assets::for_client();
+    }
+    Ok(())
 }
 
 fn enable_native_fast_feature(base_dir: &Path) -> Result<(), String> {
@@ -255,17 +294,25 @@ impl Child {
     }
 }
 
-// APIService capability denial must not wait on, or be revoked by, a slow
-// keyring/config read. Optional Fast/quota adaptations fail closed meanwhile.
+// API Service can prepare its quota view from the persisted instance binding.
+// The other features wait for the profile snapshot.
 fn profile_or_api_fallback(profile: Option<Profile>, api_service: bool) -> Option<Profile> {
     profile.or_else(|| api_service.then(Profile::default))
 }
 
 fn trusted_preload_source(profile: Option<&Profile>, api_service: bool, port: u16) -> Option<String> {
-    profile.filter(|profile| profile.active() || api_service).map(|profile| {
-        fast::browser_preload_source(profile.native_fast, profile.quota_compat,
-            profile.api_key_auth_verified, api_service, &format!("preload-{port}"))
-    })
+    let owner = format!("preload-{port}");
+    match profile {
+        Some(profile) if profile.native_fast || profile.native_predictions
+            || profile.quota_compat && !api_service => Some(fast::browser_preload_source(
+            profile.native_fast, profile.native_predictions, profile.quota_compat,
+            profile.api_key_auth_verified, api_service, profile.managed_api_quota, &owner,
+            profile.speed_assets.as_deref())),
+        _ if api_service || profile.is_some_and(|profile| profile.managed_api_quota) => {
+            Some(fast::quota_state_source(&owner, api_service))
+        }
+        _ => None,
+    }
 }
 
 // Browser pre-registration also protects restored macOS conversations from
@@ -300,7 +347,7 @@ async fn run_profile(
         return;
     };
     let preload_source = if browser_preload_enabled {
-        let (source, receiver) = watch::channel(None);
+        let (source, receiver) = watch::channel(trusted_preload_source(None, api_service, port));
         let preload_stop = stop.clone();
         let launch = startup.clone().expect("preload requires an explicit launch");
         tauri::async_runtime::spawn(async move {
@@ -354,7 +401,7 @@ async fn run_profile(
         } else if read.is_some() && !read_timed_out && read_started.elapsed() > Duration::from_secs(10) {
             // A stalled keyring probe remains single-flight; revoke active adapters
             // while waiting rather than launching more blocking credential reads.
-            if let Some(sender) = &preload_source { sender.send_replace(None); }
+            if let Some(sender) = &preload_source { sender.send_replace(trusted_preload_source(None, api_service, port)); }
             read_timed_out = true;
             initial_snapshot_ready = true;
             current_verified = false;
@@ -378,10 +425,15 @@ async fn run_profile(
             read_started = Instant::now();
             read_timed_out = false;
             read = Some(tokio::task::spawn_blocking(move || {
-                let result = read_profile(&path);
+                let result = read_profile(&path, api_service).map(|mut profile| {
+                    if profile.native_fast {
+                        profile.speed_assets = rspack_speed_assets::for_client();
+                    }
+                    profile
+                });
                 // Publish immediately from the one existing read worker, not
                 // after page discovery's network timeout or the next poll.
-                // An API binding without a verified snapshot publishes nothing.
+                // Quota data stays independent of slow or failed credential reads.
                 if let Some(sender) = sender {
                     sender.send_replace(trusted_preload_source(result.as_ref().ok(), api_service, port));
                 }
@@ -397,7 +449,7 @@ async fn run_profile(
         let allow_blank = preload_first
             || (cfg!(target_os = "windows")
                 && startup.is_some()
-                && profile.native_fast
+                && (profile.native_fast || profile.native_predictions)
                 && profile.api_key_auth_verified
                 && !profile.quota_compat);
         let Some(available) = targets(&client, port, allow_blank).await else {
@@ -434,12 +486,15 @@ async fn run_profile(
                     socket,
                     draft_profile,
                     profile.native_fast,
+                    profile.native_predictions,
                     profile.quota_compat,
                     profile.api_key_auth_verified,
                     api_service,
+                    profile.managed_api_quota,
                     child_preload_first,
                     startup,
                     receiver,
+                    profile.speed_assets.as_deref(),
                 )
                 .await;
                 if result.is_err() {
@@ -492,51 +547,126 @@ mod tests {
         })).unwrap();
         let doc: toml_edit::Document = "model_provider='relay'\n[model_providers.relay]\nbase_url='http://127.0.0.1:8000/v1'\nexperimental_bearer_token='local-key'\nrequires_openai_auth=true\n".parse().unwrap();
         let oauth = json!({"tokens":{"id_token":"id", "access_token":"access"}});
-        let profile = profile_from_values(&doc, &oauth, &cfg);
+        let profile = profile_from_values(&doc, &oauth, &cfg, false, |_, _, _| false);
         assert!(!profile.native_fast);
         assert!(!profile.api_key_auth_verified);
         assert!(profile.quota_compat);
         let api = json!({"auth_mode":"apikey","OPENAI_API_KEY":"api-key"});
-        let profile = profile_from_values(&doc, &api, &cfg);
+        let profile = profile_from_values(&doc, &api, &cfg, false, |_, _, _| false);
         assert!(profile.native_fast);
         assert!(profile.api_key_auth_verified);
         assert!(!profile.quota_compat);
-        assert!(!profile_from_values(&toml_edit::Document::new(), &oauth, &cfg).quota_compat);
+        assert!(!profile_from_values(&toml_edit::Document::new(), &oauth, &cfg, false, |_, _, _| false).quota_compat);
         let same_token: toml_edit::Document = doc
             .to_string()
             .replace("local-key", "access")
             .parse()
             .unwrap();
-        assert!(!profile_from_values(&same_token, &oauth, &cfg).quota_compat);
+        assert!(!profile_from_values(&same_token, &oauth, &cfg, false, |_, _, _| false).quota_compat);
+    }
+
+    #[test]
+    fn managed_oauth_api_quota_is_automatic_for_the_written_provider() {
+        let mut cfg = config::UserConfig::default();
+        cfg.codex_app_api_quota_compat_enabled = false;
+        let oauth = json!({"tokens":{"id_token":"id", "access_token":"oauth-token"}});
+        let doc: toml_edit::Document = concat!(
+            "model_provider='relay'\n[model_providers.relay]\n",
+            "base_url='https://relay.example.test/v1'\nrequires_openai_auth=true\n",
+            "experimental_bearer_token='api-key'\n",
+        ).parse().unwrap();
+        let profile = profile_from_values(&doc, &oauth, &cfg, true, |_, _, _| false);
+        assert!(profile.managed_api_quota);
+        assert!(profile.active());
+        assert!(!profile.quota_compat);
+        let script = trusted_preload_source(Some(&profile), false, 9333).unwrap();
+        assert!(script.contains("__cockpitEnhancements.managedApiQuota=true"));
+        assert!(!script.contains("__cockpitStartupPreloadStarted"));
+
+        let manual = profile_from_values(&doc, &oauth, &cfg, false, |_, _, _| false);
+        assert!(!manual.active());
+        let deepseek = doc.to_string().replace("requires_openai_auth=true", "requires_openai_auth=false")
+            .parse().unwrap();
+        assert!(profile_from_values(&deepseek, &oauth, &cfg, true, |_, _, _| false).managed_api_quota);
+        let official = profile_from_values(&toml_edit::Document::new(), &oauth, &cfg, true, |_, _, _| false);
+        assert!(!official.active(), "a stale projection cannot enable an official provider");
     }
 
     #[test]
     fn pure_api_verification_uses_profile_evidence_and_oauth_takes_precedence() {
         let cfg = config::UserConfig::default();
         let blank = toml_edit::Document::new();
-        assert!(!profile_from_values(&blank, &Value::Null, &cfg).api_key_auth_verified);
+        assert!(!profile_from_values(&blank, &Value::Null, &cfg, false, |_, _, _| false).api_key_auth_verified);
         assert!(
-            !profile_from_values(&blank, &json!({"OPENAI_API_KEY":"  "}), &cfg)
+            !profile_from_values(&blank, &json!({"OPENAI_API_KEY":"  "}), &cfg, false, |_, _, _| false)
                 .api_key_auth_verified
         );
         assert!(
-            profile_from_values(&blank, &json!({"OPENAI_API_KEY":"api-key"}), &cfg)
+            profile_from_values(&blank, &json!({"OPENAI_API_KEY":"api-key"}), &cfg, false, |_, _, _| false)
                 .api_key_auth_verified
         );
         let no_oauth: toml_edit::Document =
             "model_provider='local'\n[model_providers.local]\nrequires_openai_auth=false\n"
                 .parse()
                 .unwrap();
-        assert!(profile_from_values(&no_oauth, &Value::Null, &cfg).api_key_auth_verified);
+        assert!(profile_from_values(&no_oauth, &Value::Null, &cfg, false, |_, _, _| false).api_key_auth_verified);
         let bearer: toml_edit::Document = "model_provider='relay'\n[model_providers.relay]\nexperimental_bearer_token='provider-key'\n".parse().unwrap();
-        let profile = profile_from_values(&bearer, &Value::Null, &cfg);
+        let profile = profile_from_values(&bearer, &Value::Null, &cfg, false, |_, _, _| false);
         assert!(profile.api_key_auth_verified);
         assert!(profile.native_fast);
         let oauth =
             json!({"OPENAI_API_KEY":"api-key","tokens":{"id_token":"id","access_token":"access"}});
-        let profile = profile_from_values(&bearer, &oauth, &cfg);
+        let profile = profile_from_values(&bearer, &oauth, &cfg, false, |_, _, _| false);
         assert!(!profile.api_key_auth_verified);
         assert!(!profile.native_fast);
+    }
+
+    #[test]
+    fn predictions_default_on_for_local_api_and_respect_manual_disable() {
+        let mut cfg = config::UserConfig::default();
+
+        cfg.codex_app_api_quota_compat_enabled = false;
+        let doc: toml_edit::Document = "model_provider='relay'\n[model_providers.relay]\nbase_url='https://api.example.test/v1'\nrequires_openai_auth=false\n".parse().unwrap();
+        let api = json!({"auth_mode":"apikey", "OPENAI_API_KEY":"synthetic-key"});
+        assert!(profile_from_values(&doc, &api, &cfg, false, |_, _, _| false).native_predictions);
+        cfg.codex_app_native_predictions_enabled = false;
+        assert!(!profile_from_values(&doc, &api, &cfg, false, |_, _, _| false).native_predictions);
+        cfg.codex_app_native_predictions_enabled = true;
+        let profile = profile_from_values(&doc, &api, &cfg, false, |_, _, _| false);
+        assert!(profile.native_predictions);
+        assert!(profile.active());
+        assert!(profile.native_fast);
+        assert!(!profile.quota_compat);
+        let script = trusted_preload_source(Some(&profile), false, 9333).unwrap();
+        assert!(script.contains("\"nativePredictions\":true"));
+        assert!(script.contains("__cockpitNativePredictions"));
+        let oauth = json!({"tokens":{"id_token":"synthetic-id", "access_token":"synthetic-access"}});
+        assert!(!profile_from_values(&doc, &oauth, &cfg, false, |_, _, _| false).native_predictions);
+        let unsafe_base: toml_edit::Document = doc.to_string().replace("https://api.example.test/v1", "https://api.example.test/v1?key=secret").parse().unwrap();
+        assert!(!profile_from_values(&unsafe_base, &api, &cfg, false, |_, _, _| false).native_predictions);
+    }
+
+    #[test]
+    fn bound_oauth_predictions_require_verified_responses_route_without_enabling_fast() {
+        let cfg = config::UserConfig::default();
+        let doc: toml_edit::Document = "model_provider='codex_local_access'\n[model_providers.codex_local_access]\nbase_url='http://localhost:2566/v1'\nwire_api='responses'\nrequires_openai_auth=true\nexperimental_bearer_token='service-key'\n".parse().unwrap();
+        let oauth = json!({"tokens":{"id_token":"synthetic-id","access_token":"synthetic-access"}});
+        let verified = |provider: &str, base: &str, key: &str| {
+            (provider, base, key) == ("codex_local_access", "http://localhost:2566/v1", "service-key")
+        };
+        let profile = profile_from_values(&doc, &oauth, &cfg, false, verified);
+        assert!(profile.native_predictions);
+        assert!(!profile.api_key_auth_verified);
+        assert!(!profile.native_fast);
+        for (from, to) in [
+            ("localhost:2566", "localhost:8080"),
+            ("service-key", "other-key"),
+            ("responses", "chat"),
+            ("codex_local_access", "other_provider"),
+        ] {
+            let other = doc.to_string().replace(from, to).parse().unwrap();
+            assert!(!profile_from_values(&other, &oauth, &cfg, false, verified).native_predictions);
+        }
     }
 
     #[test]
@@ -562,7 +692,7 @@ mod tests {
             "file:///tmp/audio",
         ] {
             let doc: toml_edit::Document = format!("model_provider='relay'\n[model_providers.relay]\nbase_url='{base}'\nexperimental_bearer_token='api-key'\nrequires_openai_auth=true\n").parse().unwrap();
-            assert!(!profile_from_values(&doc, &auth, &cfg).quota_compat);
+            assert!(!profile_from_values(&doc, &auth, &cfg, false, |_, _, _| false).quota_compat);
         }
     }
     #[test]
@@ -576,11 +706,15 @@ mod tests {
     }
 
     #[test]
-    fn browser_preload_requires_completed_profile_evidence_even_for_api_service() {
-        assert!(trusted_preload_source(None, true, 9333).is_none());
+    fn quota_data_preload_does_not_wait_for_credentials_or_claim_native_features() {
+        let quota = trusted_preload_source(None, true, 9333).unwrap();
+        assert!(quota.contains("__cockpitQuotaState"));
+        assert!(!quota.contains("__cockpitNativeInstallStarted"));
+        assert!(!quota.contains("__cockpitStartupPreloadStarted"));
+        assert!(!quota.contains("apiKeyAuthVerified"));
         assert!(trusted_preload_source(None, false, 9333).is_none());
         assert!(trusted_preload_source(Some(&Profile::default()), false, 9333).is_none());
-        let verified = Profile { native_fast:true, api_key_auth_verified:true, quota_compat:false };
+        let verified = Profile { native_fast:true, api_key_auth_verified:true, quota_compat:false, ..Profile::default() };
         let script = trusted_preload_source(Some(&verified), true, 9333).unwrap();
         assert!(script.contains("\"nativeFast\":true"));
         assert!(script.contains("\"apiKeyAuthVerified\":true"));

@@ -7,6 +7,7 @@ struct Tool {
     id: String,
     name: String,
     args: String,
+    extra_content: Option<Value>,
     custom: bool,
     wrapped: bool,
     wire_args: String,
@@ -110,8 +111,7 @@ impl ResponsesStreamAdapter {
             "reasoning" => ("summary", "text", "response.reasoning_summary_text.delta"),
             _ => ("content", "text", "response.output_text.delta"),
         };
-        let current = self.output[index][list][0][key].as_str().unwrap_or("");
-        self.output[index][list][0][key] = json!(format!("{current}{text}"));
+        if let Value::String(current) = &mut self.output[index][list][0][key] { current.push_str(text); }
         let mut event = json!({"type":event_type,"output_index":index,"item_id":self.output[index]["id"],"delta":text});
         event[if kind == "reasoning" {
             "summary_index"
@@ -142,6 +142,9 @@ impl ResponsesStreamAdapter {
             .unwrap_or("");
         let tool = self.tools.get_mut(&index).unwrap();
         tool.custom |= custom;
+        if let Some(extra_content) = call.get("extra_content") {
+            tool.extra_content = Some(extra_content.clone());
+        }
         if let Some(id) = call["id"].as_str().filter(|s| !s.is_empty()) {
             if tool.id.is_empty() {
                 tool.id = id.to_string();
@@ -154,21 +157,17 @@ impl ResponsesStreamAdapter {
         tool.wire_args.push_str(args);
         tool.wrapped = !custom && self.context.custom(&tool.name);
         tool.custom |= tool.wrapped;
-        let decoded = if self.context.pending_name(&tool.name) {
-            // Arguments may precede the identifying name. Keep their wire bytes
-            // buffered until the request declaration decides function vs custom.
-            tool.args.clone()
-        } else if tool.wrapped {
-            super::tools::unwrap_input(&tool.wire_args, true)
-        } else {
-            tool.wire_args.clone()
-        };
-        if !decoded.starts_with(&tool.args) {
-            return Err(upstream_error(
-                "Custom tool input disagrees with its streamed prefix",
-            ));
+        if !self.context.pending_name(&tool.name) {
+            if tool.wrapped {
+                let decoded = super::tools::unwrap_input(&tool.wire_args, true);
+                if !decoded.starts_with(&tool.args) { return Err(upstream_error("Custom tool input disagrees with its streamed prefix")); }
+                tool.args = decoded;
+            } else {
+                // Ordinary arguments append in place; never recopy the complete
+                // growing call for every small upstream token delta.
+                tool.args.push_str(&tool.wire_args[previous_args..]);
+            }
         }
-        tool.args = decoded;
         let args = &tool.args[previous_args..];
         let mut raw = Vec::new();
         if !tool.added
@@ -177,6 +176,9 @@ impl ResponsesStreamAdapter {
             && !self.context.pending_name(&tool.name)
         {
             let mut item = json!({"id":format!("fc_{}",uuid::Uuid::now_v7()),"type":if tool.custom{"custom_tool_call"}else{"function_call"},"status":"in_progress","call_id":tool.id,"name":tool.name});
+            if let Some(extra_content) = &tool.extra_content {
+                item["extra_content"] = extra_content.clone();
+            }
             self.context.restore_item(&mut item);
             item[if tool.custom { "input" } else { "arguments" }] = json!("");
             self.output[tool.output] = item.clone();
@@ -194,6 +196,9 @@ impl ResponsesStreamAdapter {
             self.output[tool.output]["name"] = json!(self.context.identity(&tool.name).0);
             self.output[tool.output][if tool.custom { "input" } else { "arguments" }] =
                 json!(tool.args);
+            if let Some(extra_content) = &tool.extra_content {
+                self.output[tool.output]["extra_content"] = extra_content.clone();
+            }
         }
         for event in raw {
             events.push(self.event(event));

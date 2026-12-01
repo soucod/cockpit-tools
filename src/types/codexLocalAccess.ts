@@ -4,6 +4,7 @@ export type CodexLocalAccessClientBaseUrlHost = "localhost" | "127.0.0.1";
 export type CodexLocalAccessImageGenerationMode =
   "enabled" | "images_only" | "disabled";
 export type CodexLocalAccessGatewayMode = "legacy" | "sidecar" | "native";
+export type CodexApiKeyReasoningCeiling = "none" | "minimal" | import("./codex").CodexReasoningEffort;
 
 export type CodexLocalAccessRequestKind =
   "text" | "image_generation" | "image_edit" | "other";
@@ -55,6 +56,7 @@ export type CodexLocalAccessRoutingStrategy =
   | "plan_high_first"
   | "plan_low_first"
   | "expiry_soon_first"
+  | "five_hour_reset_soon_first"
   | "custom";
 
 export interface CodexLocalAccessCustomRoutingRule {
@@ -83,6 +85,17 @@ export interface CodexLocalAccessModelAlias {
   fork: boolean;
 }
 
+export interface CodexLocalAccessPriceOverride {
+  input?: number | null;
+  cachedInput?: number | null;
+  output?: number | null;
+}
+
+export interface CodexLocalAccessQuotaFloors {
+  hourlyPercent: number | null;
+  weeklyPercent: number | null;
+}
+
 export interface CodexLocalAccessModelPricing {
   modelId: string;
   longContextThresholdTokens?: number | null;
@@ -99,19 +112,32 @@ export interface CodexLocalAccessModelPricing {
   priorityLongInputUsdPerMillion?: number | null;
   priorityLongOutputUsdPerMillion?: number | null;
   priorityLongCachedInputUsdPerMillion?: number | null;
+  fastLongOverride?: CodexLocalAccessPriceOverride | null;
+  ultrafastLongOverride?: CodexLocalAccessPriceOverride | null;
+}
+
+export interface CodexLocalAccessWorkbuddyDelegate {
+  providerAccountId: string;
+  modelId: string;
+  publicModel: string;
+  reasoningEffort: string;
 }
 
 export interface CodexLocalAccessApiKey {
+  /** Explicit fixed-source Native DelegateTool mode; absent means the existing routing path. */
+  workbuddyDelegate?: CodexLocalAccessWorkbuddyDelegate | null;
   id: string;
   label: string;
   key: string;
   providerGateway?: unknown | null;
   inheritAccountPool?: boolean;
+  accountPoolId?: string;
   accountIds?: string[];
   priorityAccountIds?: string[];
   modelPrefix?: string | null;
   allowedModels: string[];
   excludedModels: string[];
+  maxReasoningEffort?: CodexApiKeyReasoningCeiling | null;
   tokenLimit?: number | null;
   tokenUsed: number;
   budget?: import('./codexRemoteService').CodexApiKeyBudget;
@@ -123,6 +149,8 @@ export interface CodexLocalAccessApiKey {
 }
 
 export interface CodexLocalAccessTimeouts {
+  legacyRequestReadTimeoutMs: number;
+  legacyUpstreamConnectTimeoutMs: number;
   sidecarStreamOpenTimeoutMs: number;
   sidecarStreamIdleTimeoutMs: number;
   sidecarImageStreamOpenTimeoutMs: number;
@@ -131,6 +159,7 @@ export interface CodexLocalAccessTimeouts {
   sidecarStreamKeepaliveSeconds: number;
   websocketConnectTimeoutMs: number;
   websocketInitialMessageTimeoutMs: number;
+  websocketFragmentTimeoutMs: number;
   websocketIdleTimeoutMs: number;
   websocketHeartbeatIntervalMs: number;
   upstreamSendRetryAttempts: number;
@@ -150,12 +179,21 @@ export interface CodexLocalAccessTimeoutPreset {
   updatedAt: number;
 }
 
+export interface CodexLocalAccessAccountPool {
+  id: string;
+  label: string;
+  accountIds: string[];
+}
+
 export interface CodexLocalAccessCollection {
   multiAgent?: CodexMultiAgentConfig;
   enabled: boolean;
   port: number;
   apiKey: string;
   apiKeys: CodexLocalAccessApiKey[];
+  /** Monotonic native-profile revocation tombstones; never clear in UI snapshots. */
+  workbuddyDelegateRevokedKeyIds?: string[];
+  accountPools?: CodexLocalAccessAccountPool[];
   accessScope: CodexLocalAccessScope;
   clientBaseUrlHost: CodexLocalAccessClientBaseUrlHost;
   imageGenerationMode: CodexLocalAccessImageGenerationMode;
@@ -177,6 +215,9 @@ export interface CodexLocalAccessCollection {
   capabilityFallback?: CodexCapabilityFallbackConfig;
   customRoutingRules: CodexLocalAccessCustomRoutingRule[];
   accountModelRules: CodexLocalAccessAccountModelRule[];
+  accountQuotaFloors?: Record<string, CodexLocalAccessQuotaFloors>;
+  accountSpeeds?: Record<string, 'standard' | 'fast' | 'ultrafast'>;
+  accountConcurrencyLimits?: Record<string, number>;
   modelAliases: CodexLocalAccessModelAlias[];
   modelPricingVersion: number;
   modelPricings: CodexLocalAccessModelPricing[];
@@ -233,6 +274,10 @@ export interface CodexLocalAccessUsageStats {
   cachedTokens: number;
   reasoningTokens: number;
   estimatedCostUsd: number;
+  inputText?: {
+    characters: number;
+    measuredRequests: number;
+  };
 }
 
 export interface CodexLocalAccessAccountStats {
@@ -294,6 +339,7 @@ export interface CodexTokenInputBreakdown {
   uncached_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
+  cache_write_ttl_12h_tokens?: number;
 }
 
 export interface CodexTokenOutputBreakdown {
@@ -317,6 +363,7 @@ export interface CodexLocalAccessProxyRoute {
 }
 
 export interface CodexLocalAccessUsageEvent {
+  connectionSource?: { peerIp: string; kind: 'local' | 'lan' | 'remote' };
   authorizationRoute?: 'official' | 'local_gateway' | null;
   /** Recorded fallback evidence; absent for older logs or pending diagnostics. */
   authorizationFallback?: CodexAuthorizationFallbackTrace | null;
@@ -355,6 +402,8 @@ export interface CodexLocalAccessUsageEvent {
   firstResponseMs?: number | null;
   /** Observed streaming window for this successful upstream attempt; never inferred for older logs. */
   outputGenerationMs?: number | null;
+  /** Unicode scalar count of submitted message and instruction text. */
+  inputTextCharacters?: number | null;
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
@@ -404,11 +453,35 @@ export interface CodexAuthorizationFallbackTrace {
 
 export interface CodexServiceTierAdaptation {
   requestedTier: string;
-  sentTier: 'default';
-  reason: 'official_default_only';
+  sentTier: 'default' | 'priority' | 'ultrafast';
+  reason: 'official_default_only' | 'member_speed' | 'gateway_default';
+}
+
+export interface CodexHistoryShape {
+  inputItems: number;
+  messages: number;
+  toolCalls: number;
+  toolOutputs: number;
+  compactionItems: number;
+  hasPreviousResponse: boolean;
+  hasCompactionControl: boolean;
+}
+
+export interface CodexResponsesHistoryRejection {
+  client: CodexHistoryShape;
+  upstream: CodexHistoryShape;
+  compactionRequest: boolean;
+  rebuiltHistory: boolean;
+  recoveredContinuation: boolean;
 }
 
 export interface CodexLocalAccessRequestAttempt {
+  imageRequest?: {
+    requestedModel?: string;
+    upstreamModel: string;
+    responsesModel?: string;
+    upstreamStatus?: number;
+  };
   upstreamRequestBytes?: number | null;
   requestSize?: {
     totalBytes: number;
@@ -417,10 +490,12 @@ export interface CodexLocalAccessRequestAttempt {
     instructionsBytes: number;
   } | null;
   overloadRetry?: { retry: number; waitMs: number; recoveryMs: number } | null;
+  responsesHistoryRejection?: CodexResponsesHistoryRejection | null;
   serviceTierAdaptation?: CodexServiceTierAdaptation | null;
   authorizationRoute?: 'official' | 'local_gateway' | null;
   authorizationFallback?: CodexAuthorizationFallbackTrace | null;
   upstreamRequestId?: string | null;
+  responseModel?: string | null;
   sequence: number;
   transportError?: string | null;
   transportPoolRetired?: boolean | null;
@@ -492,16 +567,21 @@ export interface CodexLocalAccessRequestLogQuery {
   endAt?: number | null;
   modelQuery?: string | null;
   accountQuery?: string | null;
+  accountNameMatches?: string[];
   /** Exact identity filters for contextual navigation; queries remain free text. */
   accountId?: string | null;
+  accountIds?: string[];
   apiKeyId?: string | null;
   apiKeyQuery?: string | null;
   instanceQuery?: string | null;
+  sourceKind?: string | null;
+  peerIp?: string | null;
   sessionQuery?: string | null;
   gatewayMode?: CodexLocalAccessGatewayMode | null;
   requestKind?: CodexLocalAccessRequestKind | null;
   success?: boolean | null;
   errorCategory?: string | null;
+  minTotalTokens?: number | null;
 }
 
 export interface CodexLocalAccessAccountCooldown {
@@ -601,6 +681,7 @@ export interface CodexServiceMemberAccess {
 }
 
 export interface CodexLocalAccessState {
+  projectStateDeferred?: boolean;
   collection: CodexLocalAccessCollection | null;
   /** Logical source identity is separate from the credential endpoint. */
   serviceMembers?: CodexServiceMemberAccess[];
@@ -688,6 +769,7 @@ export type CodexLocalAccessChatStreamEvent =
       type: "done";
       modelId: string;
       latencyMs: number | null;
+      imageDataUrl?: string;
     }
   | {
       sessionId: string;

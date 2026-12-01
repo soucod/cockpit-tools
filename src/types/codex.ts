@@ -1,5 +1,28 @@
 import { isOpenAIOfficialUsageAccount } from "../utils/openaiOfficialUsage";
 
+export interface CodexWorkbuddyDelegateModel {
+  id: string;
+  name: string;
+}
+
+export interface CodexWorkbuddyDelegateCatalog {
+  models: CodexWorkbuddyDelegateModel[];
+  currentModelId: string;
+  reasoningEfforts: string[];
+  currentReasoningEffort?: string | null;
+}
+
+export interface CodexWorkbuddyDelegateProfile {
+  id: string;
+  apiKeyId: string;
+  workbuddyAccountId: string;
+  profileDir: string;
+  publicModel: string;
+  modelId: string;
+  reasoningEffort: string;
+  launchCommand: string;
+}
+
 export type CodexApiProviderMode = "openai_builtin" | "custom";
 export type CodexProviderWireApi = "responses" | "chat_completions" | "anthropic";
 
@@ -14,6 +37,7 @@ export interface CodexExperimentalModelDefinition {
   /** undefined follows the official model reasoning levels; otherwise custom multi-select. */
   reasoning_efforts?: CodexReasoningEffort[];
   default_reasoning_effort?: CodexReasoningEffort;
+  ultra_reasoning_effort?: CodexReasoningEffort;
   /** Omitted values follow the model catalog metadata. */
   context_window?: number;
   auto_compact_token_limit?: number;
@@ -113,6 +137,9 @@ export interface CodexAccount {
   api_image_generation_account_ids?: string[] | null;
   api_image_generation_account_models?: Record<string, string> | null;
   bound_oauth_account_id?: string | null;
+  /** Linked provider account reference only; never contains the source credentials. */
+  api_credential_kind?: string | null;
+  api_credential_ref?: string | null;
   /** Grok 供应商账号绑定的 Grok 平台账号 ID：上游凭据来自该 Grok 账号（OAuth）。 */
   upstream_grok_account_id?: string | null;
   user_id?: string;
@@ -137,6 +164,7 @@ export interface CodexAccount {
   egress_proxy_url?: string | null;
   /** Explicit direct mode; absent on older accounts means follow existing defaults. */
   egress_proxy_disabled?: boolean;
+  egress_proxy_client_defaults?: boolean;
   /** Backend-provided safe proxy metadata; never contains credentials. */
   egress_proxy?: { protocol: string; server?: string; port?: number; name?: string; sourceName?: string; sourceId?: string; itemId?: string; groupId?: string | null; selectedName?: string | null; selections?: Record<string, string> } | null;
   /** Legacy import/export metadata; no longer changes outgoing requests. */
@@ -171,6 +199,7 @@ export interface CodexAccount {
   tags?: string[];
   created_at: number;
   last_used: number;
+  last_switched_at?: number | null;
 }
 
 export interface CodexAccountNoteUpdate {
@@ -399,7 +428,8 @@ export interface CodexSessionVisibilityRepairItem {
   historyProjectionCount?: number;
 }
 
-export type CodexSessionVisibilityRepairMode = 'quick' | 'deep' | 'history';
+export type CodexSessionVisibilityRepairMode = 'quick' | 'deep' | 'history' | 'projects';
+export type CodexAutomaticSessionRepair = 'off' | 'index_only' | 'quick';
 export type CodexSessionVisibilityAutoRepairMode =
   | 'legacy_before_4eb75d96'
   | 'legacy_4eb75d96'
@@ -453,6 +483,7 @@ export interface CodexSessionVisibilityRepairProgress {
 }
 
 export interface CodexSessionVisibilityRepairSummary {
+  historyRepairWarning?: string | null;
   instanceCount: number;
   mutatedInstanceCount: number;
   changedRolloutFileCount: number;
@@ -469,6 +500,7 @@ export interface CodexSessionVisibilityRepairSummary {
   metadataRebuildFailedCount: number;
   historyProjectionCount?: number;
   localProjectRecoveryDeferred?: boolean;
+  localProjectRecoveryDeferredMessage?: string;
   localProjectRecovery?: {
     projects: number;
     assignments: number;
@@ -542,13 +574,48 @@ export interface CodexSessionUsageQuery {
   fromTimestamp?: number | null;
   toTimestamp?: number | null;
   instanceId?: string | null;
+  model?: string;
+  projectKey?: string;
+  sessionId?: string;
+  includeProjects?: boolean;
+}
+
+export interface CodexSessionUsageCursor {
+  timestamp: number;
+  requestId: string;
+}
+
+export interface CodexSessionUsageRequest extends CodexSessionUsageCursor {
+  instanceId: string;
+  instanceName: string;
+  sessionId: string;
+  sessionTitle: string;
+  projectPath: string;
+  model: string;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number | null;
+  firstResponseMs?: number | null;
+  outputGenerationMs?: number | null;
+  tokensPerSecond?: number | null;
+}
+
+export interface CodexSessionUsagePage {
+  rows: CodexSessionUsageRequest[];
+  nextCursor: CodexSessionUsageCursor | null;
 }
 
 export interface CodexSessionUsageReport {
   totals: CodexSessionUsageTotals;
   byModel: CodexSessionUsageBreakdownRow[];
   byInstance: CodexSessionUsageBreakdownRow[];
+  byProject: CodexSessionUsageBreakdownRow[];
+  projectsPending: boolean;
+  modelOptions: CodexSessionUsageInstanceOption[];
+  projectOptions: CodexSessionUsageInstanceOption[];
   byDay: CodexSessionUsageBreakdownRow[];
+  byHour?: CodexSessionUsageBreakdownRow[];
   instances: CodexSessionUsageInstanceOption[];
   fromTimestamp?: number | null;
   toTimestamp?: number | null;
@@ -650,6 +717,7 @@ export interface CodexSessionExportPreview {
   missingSessionCount: number;
   totalSizeBytes: number;
   items: CodexSessionExportPreviewItem[];
+  unavailable?: Array<{ sessionId: string; title: string; reason: string }>;
 }
 
 export type CodexSessionImportPreviewStatus =
@@ -1064,6 +1132,7 @@ export function isCodexPendingOAuthAccount(account?: CodexAccount | null): boole
   }
   if (isCodexApiKeyAccount(account)) return false;
   if (isCodexAgentIdentityAccount(account)) return false;
+  if (isCodexAccountDisplayCache(account)) return false;
   const hasToken =
     Boolean((account.tokens?.access_token || "").trim()) ||
     Boolean((account.tokens?.refresh_token || "").trim()) ||
@@ -1075,6 +1144,12 @@ export function isCodexPendingOAuthAccount(account?: CodexAccount | null): boole
     Boolean((account.phone_number || "").trim()) ||
     Boolean((account.mail_url || "").trim());
   return !hasToken && hasSavedNote;
+}
+
+export const CODEX_ACCOUNT_DISPLAY_CACHE = Symbol('Codex account display cache');
+
+export function isCodexAccountDisplayCache(account: CodexAccount): boolean {
+  return CODEX_ACCOUNT_DISPLAY_CACHE in account;
 }
 
 export function isCodexNewApiAccount(account: CodexAccount): boolean {
@@ -1472,7 +1547,15 @@ export function getCodexSubscriptionPresentationForAccount(
   t: Translate,
 ): CodexSubscriptionPresentation {
   const base = getCodexSubscriptionPresentation(account.subscription_active_until, t);
-  if (base.bucket !== "missing") return base;
+  if (base.bucket !== "missing") {
+    if (!account.subscription_query_last_error) return base;
+    return {
+      ...base,
+      tone: "missing",
+      valueText: t("codex.subscription.expiryUnconfirmed"),
+      titleText: t("codex.subscription.titleWithUnconfirmedDate", { date: base.detailText }),
+    };
+  }
 
   if (!isCodexAccessTokenOnlySubscriptionLimited(account)) return base;
 

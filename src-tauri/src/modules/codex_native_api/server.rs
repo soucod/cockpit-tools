@@ -47,7 +47,14 @@ pub struct Options {
     /// Zero preserves the host's per-account concurrency policy without another global cap.
     pub max_in_flight: usize,
     pub request_timeout: Duration,
+    pub request_body_timeout: Option<Duration>,
     pub idle_timeout: Duration,
+}
+
+impl Options {
+    pub(super) fn body_timeout(&self) -> Duration {
+        self.request_body_timeout.unwrap_or(self.request_timeout)
+    }
 }
 
 impl Default for Options {
@@ -63,22 +70,34 @@ impl Default for Options {
             max_provider_event_bytes: 4 * 1024 * 1024,
             max_in_flight: 0,
             request_timeout: Duration::from_secs(30),
+            request_body_timeout: None,
             idle_timeout: Duration::from_secs(180),
         }
     }
 }
 
 pub(super) struct AppState {
+    pub reasoning_proofs: super::reasoning_policy::ProofCache,
     pub host: Arc<dyn Host>,
     pub identity: Arc<IdentityStore>,
     pub options: Options,
     pub stop: StopSignal,
     pub anthropic_search: Arc<super::anthropic_search_cache::Cache>,
+    pub workbuddy_delegate: Arc<super::workbuddy_delegate_runtime::Registry>,
     activity: Arc<Activity>,
     capacity: Arc<Semaphore>,
 }
 
 impl AppState {
+    pub(super) fn begin_with_peer(
+        &self,
+        peer: Option<SocketAddr>,
+    ) -> Result<RequestTracker, ServiceError> {
+        let mut tracker = self.begin()?;
+        tracker.set_peer(peer.map(|address| address.ip().to_canonical()));
+        Ok(tracker)
+    }
+
     pub(super) fn blocking_work(&self) -> super::lifecycle::BlockingWorkGuard {
         super::lifecycle::BlockingWorkGuard::new(self.activity.clone())
     }
@@ -147,6 +166,10 @@ impl AppState {
     }
 }
 
+pub(super) fn request_peer(request: &axum::http::Extensions) -> Option<SocketAddr> {
+    request.get::<axum::extract::ConnectInfo<SocketAddr>>().map(|peer| peer.0)
+}
+
 pub struct Handle {
     pub addr: SocketAddr,
     host: Arc<dyn Host>,
@@ -154,9 +177,19 @@ pub struct Handle {
     stop: watch::Sender<bool>,
     activity: Arc<Activity>,
     task: Option<JoinHandle<Result<(), std::io::Error>>>,
+    maintenance_task: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    workbuddy_delegate: Arc<super::workbuddy_delegate_runtime::Registry>,
 }
 
 impl Handle {
+    #[cfg(test)]
+    pub(crate) fn set_workbuddy_test_cli(&self, executable: PathBuf, cli_path: PathBuf) {
+        self.workbuddy_delegate.set_test_cli(executable, cli_path);
+    }
+    pub fn identity_store(&self) -> Arc<IdentityStore> {
+        Arc::clone(&self.identity)
+    }
     pub fn set_session_identity_mapping_enabled(&self, enabled: bool) {
         self.identity.set_session_identity_mapping_enabled(enabled);
     }
@@ -185,6 +218,12 @@ impl Handle {
 
     pub async fn shutdown(&mut self, grace: Duration) -> Result<(), String> {
         self.stop.send_replace(true);
+        if let Some(task) = self.maintenance_task.take() {
+            task.abort();
+            // No new maintenance worker can be submitted after this join.
+            // An already submitted one retains its own BlockingWorkGuard.
+            let _ = task.await;
+        }
         let deadline = tokio::time::Instant::now() + grace;
         if let Some(mut task) = self.task.take() {
             match tokio::time::timeout_at(deadline, &mut task).await {
@@ -214,9 +253,30 @@ impl Handle {
 impl Drop for Handle {
     fn drop(&mut self) {
         self.stop.send_replace(true);
+        if let Some(task) = self.maintenance_task.take() {
+            task.abort();
+        }
         if let Some(task) = self.task.take() {
             task.abort();
         }
+    }
+}
+
+async fn bind_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    #[cfg(windows)]
+    {
+        use socket2::{Domain, Protocol, Socket, Type};
+
+        // This constructor sets WSA_FLAG_NO_HANDLE_INHERIT at socket creation.
+        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&addr.into())?;
+        socket.listen(128)?;
+        TcpListener::from_std(socket.into())
+    }
+    #[cfg(not(windows))]
+    {
+        TcpListener::bind(addr).await
     }
 }
 
@@ -250,16 +310,23 @@ pub async fn start(
     )
     .await
     .map_err(|error| error.message)?;
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(|error| error.to_string())?;
+    let listener = bind_listener(addr).await.map_err(|error| {
+        match error.kind() {
+            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied => {
+                format!("listen tcp {addr}: bind: {error}")
+            }
+            _ => error.to_string(),
+        }
+    })?;
     let addr = listener.local_addr().map_err(|error| error.to_string())?;
     let activity = Arc::new(Activity::default());
     identity.set_session_identity_mapping_enabled(options.session_identity_mapping_enabled);
     identity.set_shared_continuation_references(options.shared_continuation_references);
     let identity = Arc::new(identity);
     let state = Arc::new(AppState {
+        reasoning_proofs: Default::default(),
         anthropic_search: Default::default(),
+        workbuddy_delegate: Default::default(),
         host: host.clone(),
         identity: identity.clone(),
         capacity: Arc::new(Semaphore::new(options.max_in_flight)),
@@ -382,6 +449,9 @@ pub async fn start(
             "/v1/realtime/translations",
             post(super::auxiliary::http).get(super::auxiliary::http),
         );
+    let delegate_registry = Arc::clone(&state.workbuddy_delegate);
+    #[cfg(test)]
+    let test_delegate_registry = Arc::clone(&delegate_registry);
     let router = router
         .fallback(|| async {
             ServiceError::new(
@@ -399,6 +469,11 @@ pub async fn start(
         .layer(axum::middleware::from_fn_with_state(state.clone(), super::http_compression::response))
         .layer(axum::middleware::from_fn(cors))
         .with_state(state);
+    let maintenance_task = spawn_identity_maintenance_loop(
+        Arc::clone(&identity),
+        Arc::clone(&activity),
+        StopSignal(receiver.clone()),
+    );
     let task = tokio::spawn(async move {
         axum::serve(
             listener,
@@ -406,6 +481,7 @@ pub async fn start(
         )
         .with_graceful_shutdown(async move {
             StopSignal(receiver).wait().await;
+            delegate_registry.shutdown().await;
         })
         .await
     });
@@ -416,6 +492,100 @@ pub async fn start(
         stop,
         activity,
         task: Some(task),
+        maintenance_task: Some(maintenance_task),
+        #[cfg(test)]
+        workbuddy_delegate: test_delegate_registry,
+    })
+}
+
+fn spawn_identity_maintenance_loop(
+    identity: Arc<IdentityStore>,
+    activity: Arc<Activity>,
+    mut stop: StopSignal,
+) -> JoinHandle<()> {
+    const INITIAL_DELAY: Duration = Duration::from_secs(30);
+    const INTERVAL: Duration = Duration::from_secs(10 * 60);
+    const BATCH_PAUSE: Duration = Duration::from_millis(25);
+    const MAX_BATCHES_PER_CYCLE: usize = 64;
+
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = stop.wait() => return,
+            _ = tokio::time::sleep(INITIAL_DELAY) => {}
+        }
+        loop {
+            if stop.stopped() {
+                return;
+            }
+            if let Some(_guard) = identity.try_acquire_maintenance_guard() {
+                let policy = super::identity::maintenance::MaintenancePolicy::default();
+                let mut total = super::identity::maintenance::MaintenanceReport::default();
+                for _ in 0..MAX_BATCHES_PER_CYCLE {
+                    if stop.stopped() {
+                        return;
+                    }
+                    if activity.count.load(Ordering::Acquire) != 0 {
+                        tokio::select! {
+                            _ = stop.wait() => return,
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                        }
+                    }
+                    let store = Arc::clone(&identity);
+                    let work = super::lifecycle::BlockingWorkGuard::new(Arc::clone(&activity));
+                    let now_secs = chrono::Utc::now().timestamp();
+                    let started = std::time::Instant::now();
+                    let batch = tokio::task::spawn_blocking(move || {
+                        let _work = work;
+                        store.prune_archive_batch(now_secs, &policy, false)
+                    })
+                    .await;
+                    let elapsed = started.elapsed();
+                    if elapsed >= Duration::from_secs(1) {
+                        tracing::warn!(target: "codex_api", elapsed_ms = elapsed.as_millis() as u64,
+                            active_requests = activity.count.load(Ordering::Acquire), "[NativeAPI][slow_maintenance_batch]");
+                    }
+                    match batch {
+                        Ok(Ok(report)) => {
+                            let has_more = report.has_more;
+                            total.merge(report);
+                            if !has_more {
+                                break;
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            crate::modules::logger::log_warn(&format!(
+                                "[NativeAPI][maintenance] identity.sqlite 后台清理失败: {error}"
+                            ));
+                            break;
+                        }
+                        Err(error) => {
+                            crate::modules::logger::log_warn(&format!(
+                                "[NativeAPI][maintenance] identity.sqlite 后台任务异常: {error}"
+                            ));
+                            break;
+                        }
+                    }
+                    tokio::select! {
+                        _ = stop.wait() => return,
+                        _ = tokio::time::sleep(BATCH_PAUSE) => {}
+                    }
+                }
+                if total.any_deleted() || total.vacuumed {
+                    crate::modules::logger::log_info(&format!(
+                        "[NativeAPI][maintenance] identity.sqlite 已清理: history={}, partial={}, checkpoints={}, items={}, vacuumed={}",
+                        total.deleted_history_rows,
+                        total.deleted_partial_rows,
+                        total.deleted_checkpoint_rows,
+                        total.deleted_item_rows,
+                        total.vacuumed,
+                    ));
+                }
+            }
+            tokio::select! {
+                _ = stop.wait() => return,
+                _ = tokio::time::sleep(INTERVAL) => {}
+            }
+        }
     })
 }
 
@@ -554,6 +724,26 @@ pub(super) fn outbound_headers(headers: &HeaderMap) -> HeaderMap {
                         | "sec-websocket-version"
                         | "sec-websocket-extensions"
                         | "sec-websocket-protocol"
+                        // Ingress metadata does not describe the new provider connection.
+                        // Match exact names to preserve identity and custom API headers.
+                        | "forwarded"
+                        | "x-forwarded-for"
+                        | "x-forwarded-host"
+                        | "x-forwarded-proto"
+                        | "x-forwarded-port"
+                        | "x-forwarded-server"
+                        | "x-real-ip"
+                        | "true-client-ip"
+                        | "cf-connecting-ip"
+                        | "cf-connecting-ipv6"
+                        | "cf-pseudo-ipv4"
+                        | "cf-ipcountry"
+                        | "cf-ray"
+                        | "cf-visitor"
+                        | "cf-warp-tag-id"
+                        | "cf-worker"
+                        | "cf-ew-via"
+                        | "cdn-loop"
                 )
                 && !connection_fields
                     .iter()
@@ -663,6 +853,8 @@ mod shutdown_handoff_tests {
             stop,
             activity: activity.clone(),
             task: Some(tokio::spawn(async { Ok(()) })),
+            maintenance_task: None,
+            workbuddy_delegate: Default::default(),
         };
         assert!(handle.shutdown(Duration::from_millis(5)).await.is_err());
         assert!(
@@ -680,7 +872,9 @@ mod shutdown_handoff_tests {
             let temp = tempfile::tempdir().unwrap();
             let (_, stopped) = watch::channel(false);
             let state = AppState {
+                reasoning_proofs: Default::default(),
                 anthropic_search: Default::default(),
+                workbuddy_delegate: Default::default(),
                 host: Arc::new(UnusedHost),
                 identity: Arc::new(
                     IdentityStore::open(temp.path().join("identity.sqlite")).unwrap(),
@@ -716,7 +910,9 @@ mod shutdown_handoff_tests {
             let (stop, stopped) = watch::channel(false);
             let activity = Arc::new(Activity::default());
             let state = Arc::new(AppState {
+                reasoning_proofs: Default::default(),
                 anthropic_search: Default::default(),
+                workbuddy_delegate: Default::default(),
                 host: Arc::new(UnusedHost),
                 identity: Arc::new(
                     IdentityStore::open(temp.path().join("identity.sqlite")).unwrap(),
@@ -756,6 +952,8 @@ mod shutdown_handoff_tests {
                 stop,
                 activity: activity.clone(),
                 task: Some(tokio::spawn(async { Ok(()) })),
+                maintenance_task: None,
+                workbuddy_delegate: Default::default(),
             };
             assert_eq!(activity.tasks.load(Ordering::SeqCst), 1);
             assert!(handle.shutdown(Duration::from_millis(10)).await.is_err());

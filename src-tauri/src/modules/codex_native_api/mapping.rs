@@ -20,6 +20,7 @@ pub(super) use continuation::recover as recover_previous;
 
 #[derive(Clone)]
 pub(super) struct Prepared {
+    pub reasoning_ceiling_proof: Option<crate::models::codex_local_access::CodexReasoningLevel>,
     pub execution: super::execution::Execution,
     pub route: Route,
     pub headers: HeaderMap,
@@ -62,6 +63,22 @@ impl Prepared {
             .filter(|_| self.rebuild_applied)
             .map_or(&self.source_headers, |plan| &plan.headers)
     }
+}
+
+fn json_byte_len(value: &Value) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, value).expect("count JSON bytes");
+    counter.0
 }
 
 pub(super) async fn prepare(
@@ -218,23 +235,25 @@ async fn prepare_excluding_inner(
         .to_string();
     let (prepared_body, boundary_tools_prepared) = super::multi_agent_transport::ingress(state, caller, incoming, body, &model).await?;
     body = prepared_body;
-    let requested_rebuild = !compact
-        && super::execution::current()
-            .is_some_and(|execution| execution.policy.account_switch_rebuild);
+    let requested_rebuild = super::execution::current()
+        .is_some_and(|execution| execution.policy.account_switch_rebuild);
     let mut context =
         inspect_mode(state, caller, incoming, &body, requested_rebuild || compact).await?;
     if let Some(owner) = partial_owner { context.prefer_partial_owner(owner)?; }
     // A preferred owner supplied by the partial-HTTP continuation path is a
     // transport constraint, not a replaceable affinity hint.
-    let enabled = requested_rebuild && preferred.is_none();
-    let (context_next, rebuild_plan) = if enabled {
+    // A standalone compact request needs a replay plan only when history
+    // pins it to an account that may not serve the requested model.
+    let enabled = requested_rebuild
+        && preferred.is_none()
+        && (!compact || context.state_account_id.is_some());
+    let (context_next, rebuild_plan, body) = if enabled {
         let identity = state.identity.clone();
         let headers_copy = incoming.clone();
-        let body_copy = body.clone();
         let max_body_bytes = state.options.max_body_bytes;
         super::blocking::run_prepared(state, move || {
             let mut plan =
-                identity.configure_rebuild(&mut context, &headers_copy, &body_copy, enabled)?;
+                identity.configure_rebuild(&mut context, &headers_copy, &body, enabled)?;
             if plan.is_none() {
                 // Account selection must know a complete cached continuation
                 // is available even before the selected HTTP transport applies
@@ -242,20 +261,20 @@ async fn prepare_excluding_inner(
                 plan = identity.preview_rebuild_with_checkpoint_parameters(
                     &context,
                     &headers_copy,
-                    &body_copy,
+                    &body,
                 )?;
             }
             let plan = plan.filter(|plan| {
-                max_body_bytes == usize::MAX || plan.body.to_string().len() <= max_body_bytes
+                max_body_bytes == usize::MAX || json_byte_len(&plan.body) <= max_body_bytes
             });
-            if enabled && plan.is_none() {
+            if !compact && plan.is_none() {
                 identity.protect_unrebuildable(&mut context)?;
             }
-            Ok::<_, ServiceError>((context, plan))
+            Ok::<_, ServiceError>((context, plan, body))
         })
         .await?
     } else {
-        (context, None)
+        (context, None, body)
     };
     let mut context = context_next;
     if preferred.is_some_and(|account| {
@@ -270,7 +289,7 @@ async fn prepare_excluding_inner(
             "The continuation belongs to a different account; reconnect with full input",
         ));
     }
-    let request = RouteRequest {
+    let mut request = RouteRequest {
         model,
         session_id: context.session_id.clone(),
         thread_id: context.thread_id.clone(),
@@ -290,13 +309,25 @@ async fn prepare_excluding_inner(
         capability_fallback_from,
         auxiliary: websocket.then(|| "responses.websocket".to_owned()),
     };
-    let selected = match route(state, caller, request.clone()).await {
+    let allow_local_reselect = !compact
+        && preferred.is_none()
+        && request.preferred_account_id.is_none()
+        && request.target_account_id.is_none()
+        && request.capability_fallback_from.is_none()
+        && local_quota_replay_is_portable(incoming, &body);
+    let selected = if !compact && rebuild_plan.is_some() && request.preferred_account_id.is_some() {
+        super::execution::within(state, state.host.route_for_rebuild(caller, request.clone())).await
+    } else {
+        route_skipping_local_quota(state, caller, &mut request, allow_local_reselect).await
+    };
+    let selected = match selected {
         Ok(selected) => selected,
         Err(error)
             if matches!(
                 error.code,
                 "account_cooling" | "account_binding_unavailable" | "no_available_account"
-            ) && rebuild_plan.is_some()
+            ) && (!compact || (error.status == 409 && error.code == "account_binding_unavailable"))
+                && rebuild_plan.is_some()
                 && request.preferred_account_id.is_some() =>
         {
             let mut excluded = request.excluded_account_ids.clone();
@@ -310,11 +341,107 @@ async fn prepare_excluding_inner(
                 excluded,
                 request.capability_fallback_from.clone(),
                 websocket,
+                compact,
             )
             .await;
         }
+        Err(error)
+            if !websocket
+                && error.status == 409
+                && error.code == "account_binding_unavailable"
+                && rebuild_plan.is_none()
+                && preferred.is_none()
+                && request.preferred_account_id.is_some()
+                && context.state_account_id.as_deref()
+                    == request.preferred_account_id.as_deref()
+                && context.replay_without_owner()
+                && body
+                    .get("input")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| {
+                        !items.is_empty()
+                            && super::responses_custom_results::replayable(items)
+                    }) =>
+        {
+            // The durable binding is advisory when the complete conversation is
+            // already inline: replayable encrypted content, detached turn and
+            // parent anchors carry no owner transfer. Re-route without the pin
+            // so a model served by another account cannot strand the thread
+            // with 409 account_binding_unavailable; the selected account
+            // republishes affinity and accepted history on success.
+            request.preferred_account_id = None;
+            route_skipping_local_quota(state, caller, &mut request, allow_local_reselect).await?
+        }
+        Err(error)
+            if !compact
+                && error.code == "quota_reserved"
+                && error.upstream_not_sent
+                && error.local_rejected_account_id.is_some()
+                && rebuild_plan.as_ref().is_some_and(|plan| {
+                    local_quota_references_are_clean(&plan.headers, &plan.body, true)
+                })
+                && !allow_local_reselect
+                && preferred.is_none()
+                && request.target_account_id.is_none()
+                && request.capability_fallback_from.is_none() =>
+        {
+            let mut excluded = request.excluded_account_ids.clone();
+            for account in [
+                request.preferred_account_id.as_ref(),
+                error.local_rejected_account_id.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !excluded.contains(account) {
+                    excluded.push(account.clone());
+                }
+            }
+            let replacement = prepare_rebuilt(
+                state,
+                caller,
+                incoming,
+                &body,
+                rebuild_plan.unwrap(),
+                excluded,
+                request.capability_fallback_from.clone(),
+                websocket,
+                false,
+            )
+            .await;
+            return match replacement {
+                Err(replacement_error)
+                    if matches!(replacement_error.code, "no_available_account" | "quota_reserved") =>
+                {
+                    Err(error)
+                }
+                result => result,
+            };
+        }
+        Err(error)
+            if !websocket
+                && !compact
+                && body["previous_response_id"].is_string()
+                && context.state_account_id.is_some()
+                && error.status == 409
+                && matches!(error.code, "account_binding_unavailable" | "account_not_allowed")
+                && super::output_error::is_codex_client(incoming) =>
+        {
+            return Err(ServiceError::new(
+                400,
+                error.code,
+                "This conversation is bound to its original account. Restore access to that account and retry, or start a new conversation.",
+            )
+            .with_error_details(serde_json::json!({"retryable": false})));
+        }
         Err(error) => return Err(error),
     };
+    // DeepSeek's Responses API is stateless. Reuse the verified HTTP checkpoint
+    // for an explicit continuation while leaving complete inputs on their usual path.
+    let official_deepseek_continuation = body["previous_response_id"]
+        .as_str()
+        .is_some_and(|id| !id.trim().is_empty())
+        && crate::modules::codex_account::is_official_deepseek_base_url(&selected.base_url);
     if !compact
         // SIWC sockets are bridged to stateless HTTP. A reconnect has no local
         // socket checkpoint, so expand a validated durable response here too.
@@ -322,7 +449,8 @@ async fn prepare_excluding_inner(
         && (!websocket || selected.chatgpt_plan)
         && ((selected.chatgpt && !selected.headers.contains_key("x-xai-token-auth"))
             || selected.chatgpt_plan
-            || super::grok_errors::applies(&selected))
+            || super::grok_errors::applies(&selected)
+            || official_deepseek_continuation)
         && selected.wire_api == super::contract::WireApi::Responses
         && (body
             .get("previous_response_id")
@@ -330,12 +458,12 @@ async fn prepare_excluding_inner(
             || body.get("input").is_some_and(Value::is_string))
     {
         let identity = state.identity.clone();
-        let original_body = body.clone();
+        let original_body = body;
         let original_headers = incoming.clone();
         let source_body = original_body.clone();
         let source_headers = original_headers.clone();
         let max_body_bytes = state.options.max_body_bytes;
-        let expanded_previous = body
+        let expanded_previous = original_body
             .get("previous_response_id")
             .is_some_and(Value::is_string);
         let (context, normalized_body, plan) = super::blocking::run_prepared(state, move || {
@@ -346,7 +474,7 @@ async fn prepare_excluding_inner(
             } else {
                 identity.configure_rebuild(&mut context, &original_headers, &normalized, enabled)?
             };
-            if max_body_bytes != usize::MAX && plan.as_ref().map_or(&normalized, |plan| &plan.body).to_string().len() > max_body_bytes {
+            if max_body_bytes != usize::MAX && json_byte_len(plan.as_ref().map_or(&normalized, |plan| &plan.body)) > max_body_bytes {
                 return Err(ServiceError::new(413, "continuation_history_too_large",
                     "Expanded conversation exceeds the request size limit; existing history was preserved"));
             }
@@ -392,7 +520,8 @@ async fn prepare_excluding_inner(
         boundary_tools_prepared,
     )
     .await?;
-    if prepared.route.wire_api == super::contract::WireApi::Responses
+    if !compact
+        && prepared.route.wire_api == super::contract::WireApi::Responses
         && prepared.rebuild_plan.is_none()
     {
         prepared.rebuild_plan = rebuild_plan;
@@ -570,7 +699,7 @@ async fn finalize(
     if !selected.chatgpt_plan && selected.official_fallback_registration_id.is_some()
         && !official_fallback::same_owner(state, &context, &selected).await? {
         let (rebuilt, plan) = official_fallback::replay(state, caller, incoming, &body, context.clone(), None)
-            .await?.ok_or_else(|| official_fallback::history_recovery("history_unavailable"))?;
+            .await?.ok_or_else(|| official_fallback::HistoryRecovery::Missing.error())?;
         context = rebuilt;
         body = plan.body.clone();
         request.preferred_account_id = None;
@@ -626,15 +755,15 @@ async fn finalize(
         "preflight",
     )
     .await.map_err(|error| {
-        if official_candidate && matches!(error.code,
-            "capability_fallback_history_unsafe" | "capability_fallback_encryption_unsafe") {
-            official_fallback::history_recovery("history_not_portable")
-        } else {
-            error
+        match (official_candidate, error.code) {
+            (true, "capability_fallback_history_unsafe") => official_fallback::HistoryRecovery::Unverified.error(),
+            (true, "capability_fallback_encryption_unsafe") => official_fallback::HistoryRecovery::Encrypted.error(),
+            _ => error,
         }
     })?;
     let mut context = selection.context;
     let selected = selection.route;
+    let mapping_enabled = context.restrict_session_mapping(selected.uses_codex_session_mapping());
     let request = selection.request;
     let mut body = selection.body;
     let incoming = &selection.headers;
@@ -678,8 +807,27 @@ async fn finalize(
     .await?;
     let source_headers = logical_headers;
     let mut headers = outbound_headers(incoming);
+    if !mapping_enabled {
+        for (name, marker) in super::websocket::ROUTING_HEADERS {
+            if incoming.contains_key(marker) {
+                headers.remove(name);
+            }
+        }
+    }
     headers.extend(selected.headers.clone());
     super::server::forward_remote_scope_headers(incoming,&selected,&mut headers);
+    if mapping_enabled
+        && context.generated_session
+        && selected.wire_api == super::contract::WireApi::Responses
+        && !compact
+        && image_route_request.is_none()
+        && request.auxiliary.is_none()
+        && source_body.get("store").and_then(Value::as_bool) == Some(false)
+        && body["prompt_cache_key"].is_string()
+        && local_quota_replay_is_portable(incoming, &source_body)
+    {
+        context.use_prompt_cache_session(&headers, &body)?;
+    }
     let identity = state.identity.clone();
     let account_id = selected.continuity_id().to_owned();
     let owner_id = selected.owner_id.clone();
@@ -691,21 +839,25 @@ async fn finalize(
     .await?;
     let mut headers = headers;
     super::account_installation::apply(&selected, &mut headers, &mut body)?;
-    if selected.headers.contains_key("x-xai-token-auth") {
-        headers.remove("x-grok-conv-id");
-        if let Some(session) = headers.get("session-id").cloned() {
+    if selected.headers.contains_key("x-xai-token-auth")
+        && !headers.contains_key("x-grok-conv-id")
+    {
+        if let Some(session) = headers
+            .get("session-id")
+            .or_else(|| headers.get("session_id"))
+            .cloned()
+        {
             headers.insert("x-grok-conv-id", session);
         }
     }
     body["model"] = Value::String(selected.model.clone());
     if selected.chatgpt_plan {
         super::chatgpt_plan_wire::adapt_service_tier(&mut body);
-    } else if body.get("service_tier").is_none() {
-        if let Some(tier) = &selected.default_service_tier {
-            body["service_tier"] = Value::String(tier.clone());
-        }
+    } else {
+        apply_route_service_tier(&mut body, &source_headers, selected.default_service_tier.as_ref());
     }
     Ok(Prepared {
+        reasoning_ceiling_proof: None,
         execution: super::execution::current_or_new(state).await?,
         route: selected,
         headers,
@@ -741,6 +893,196 @@ async fn route(
     super::execution::route(state, caller, request).await
 }
 
+/// Exclude only a locally rejected, unsent candidate. Scope and authorization
+/// are re-evaluated by the host for every selection, and each identity is tried
+/// at most once within the same opening deadline.
+async fn route_skipping_local_quota(
+    state: &AppState,
+    caller: &Caller,
+    request: &mut RouteRequest,
+    allow_reselect: bool,
+) -> Result<Route, ServiceError> {
+    let mut first_local_error: Option<ServiceError> = None;
+    loop {
+        match route(state, caller, request.clone()).await {
+            Ok(selected) => return Ok(selected),
+            Err(error)
+                if allow_reselect && error.code == "quota_reserved" && error.upstream_not_sent =>
+            {
+                let Some(account_id) = error.local_rejected_account_id.as_ref() else {
+                    return Err(error);
+                };
+                if account_id.is_empty() || request.excluded_account_ids.contains(account_id) {
+                    return Err(first_local_error.unwrap_or(error));
+                }
+                request.excluded_account_ids.push(account_id.clone());
+                if first_local_error.is_none() {
+                    first_local_error = Some(error);
+                }
+            }
+            Err(error) if error.code == "no_available_account" => {
+                return Err(first_local_error.unwrap_or(error));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Check only the inputs to a new local-quota fallback. A validated rebuild
+/// may preserve portable encrypted history, but no owner-scoped routing token.
+fn local_quota_references_are_clean(
+    headers: &HeaderMap,
+    body: &Value,
+    allow_portable_opaque: bool,
+) -> bool {
+    #[derive(Clone, Copy)]
+    enum Scope {
+        Body,
+        Input,
+        InputItem,
+        Tools,
+        Tool,
+        Other,
+    }
+
+    fn account_bound(value: &Value, allow_portable_opaque: bool, scope: Scope) -> bool {
+        match value {
+            Value::Object(fields) => {
+                if !allow_portable_opaque
+                    && super::agent_communication::encrypted_message(value).is_some()
+                {
+                    return true;
+                }
+                let kind = fields.get("type").and_then(Value::as_str);
+                let function_definition = matches!(scope, Scope::Tool)
+                    && fields.get("name").is_some_and(Value::is_string)
+                    && (matches!(kind, Some("function" | "custom"))
+                        || (kind.is_none()
+                            && (fields.contains_key("parameters")
+                                || fields.contains_key("input_schema"))));
+                fields.iter().any(|(key, value)| {
+                    // These fields describe future arguments in a tool
+                    // definition. Continue scanning actual call arguments.
+                    if function_definition
+                        && matches!(key.as_str(), "parameters" | "input_schema" | "schema")
+                    {
+                        return false;
+                    }
+                    let child_scope = match scope {
+                        Scope::Body if key == "tools" => Scope::Tools,
+                        Scope::Body if key == "input" => Scope::Input,
+                        Scope::InputItem
+                            if key == "tools"
+                                && matches!(
+                                    kind,
+                                    Some("additional_tools" | "tool_search_output")
+                                ) =>
+                        {
+                            Scope::Tools
+                        }
+                        Scope::Tool if key == "tools" && kind == Some("namespace") => Scope::Tools,
+                        Scope::Tool if key == "function" && kind == Some("function") => Scope::Tool,
+                        _ => Scope::Other,
+                    };
+                    ((!value.is_null())
+                        && (key.eq_ignore_ascii_case("x-codex-turn-state")
+                            || key.eq_ignore_ascii_case("previous_response_id")
+                            || key.eq_ignore_ascii_case("parent_response_id")
+                            || key.eq_ignore_ascii_case("conversation_id")
+                            || (!allow_portable_opaque
+                                && (key == "encrypted_content"
+                                    || key == "signature"
+                                    || (key == "encrypted_function_args"
+                                        && value
+                                            .as_array()
+                                            .is_none_or(|items| !items.is_empty()))))))
+                        || account_bound(value, allow_portable_opaque, child_scope)
+                })
+            }
+            Value::Array(items) => {
+                let child_scope = match scope {
+                    Scope::Input => Scope::InputItem,
+                    Scope::Tools => Scope::Tool,
+                    _ => Scope::Other,
+                };
+                items
+                    .iter()
+                    .any(|item| account_bound(item, allow_portable_opaque, child_scope))
+            }
+            _ => false,
+        }
+    }
+    // Identity inspection accepts this JSON in either location. Looking only
+    // at the outer string would miss an upstream-owned routing token inside it.
+    fn metadata_is_safe(raw: &str, allow_portable_opaque: bool) -> bool {
+        serde_json::from_str::<Value>(raw)
+            .ok()
+            .is_some_and(|value| {
+                value.is_object() && !account_bound(&value, allow_portable_opaque, Scope::Other)
+            })
+    }
+    let header_metadata_portable = headers
+        .get_all("x-codex-turn-metadata")
+        .iter()
+        .all(|value| {
+            value
+                .to_str()
+                .ok()
+                .is_some_and(|raw| metadata_is_safe(raw, allow_portable_opaque))
+        });
+    let body_metadata_portable = body
+        .pointer("/client_metadata/x-codex-turn-metadata")
+        .is_none_or(|value| {
+            value
+                .as_str()
+                .is_some_and(|raw| metadata_is_safe(raw, allow_portable_opaque))
+        });
+    body.get("conversation").is_none_or(Value::is_null)
+        && body.get("conversation_id").is_none_or(Value::is_null)
+        && !headers.contains_key("x-codex-turn-state")
+        && !headers.contains_key("conversation_id")
+        && header_metadata_portable
+        && body_metadata_portable
+        && !account_bound(body, allow_portable_opaque, Scope::Body)
+}
+
+/// A local pre-dispatch rejection permits ordinary reselection only for input
+/// that carries no upstream-owned references. A validated rebuild plan is the
+/// separate path for continuations and encrypted history.
+pub(super) fn local_quota_replay_is_portable(headers: &HeaderMap, body: &Value) -> bool {
+    let portable_input = match body.get("input") {
+        Some(Value::String(_)) => true,
+        Some(Value::Array(items)) => {
+            // Incomplete tool calls may depend on prior upstream state even
+            // when they carry no explicit opaque reference.
+            super::identity::rebuild::replay_items(items)
+                && super::identity::rebuild::paired_tools(items)
+        }
+        _ => false,
+    };
+    portable_input
+        && super::identity::rebuild::replay_tools(body.get("tools"))
+        && local_quota_references_are_clean(headers, body, false)
+}
+
+/// Match the branch `retry_other_account_inner` will actually execute. A
+/// rebuild plan is not used for raw Chat or dedicated Images requests.
+pub(super) fn local_quota_prepared_replay_is_safe(prepared: &Prepared) -> bool {
+    if prepared.request.capability_fallback_from.is_some() {
+        return false;
+    }
+    if let Some(plan) = prepared
+        .rebuild_plan
+        .as_ref()
+        .filter(|_| prepared.raw_chat.is_none() && prepared.image_route_request.is_none())
+    {
+        return prepared.route.wire_api == super::contract::WireApi::Responses
+            && local_quota_references_are_clean(&plan.headers, &plan.body, true);
+    }
+    prepared.request.preferred_account_id.is_none()
+        && local_quota_replay_is_portable(&prepared.source_headers, &prepared.source_body)
+}
+
 async fn prepare_rebuilt(
     state: &AppState,
     caller: &Caller,
@@ -750,6 +1092,7 @@ async fn prepare_rebuilt(
     excluded: Vec<String>,
     capability_fallback_from: Option<String>,
     websocket: bool,
+    compact: bool,
 ) -> Result<Prepared, ServiceError> {
     let model = plan.body["model"].as_str().unwrap_or_default().to_owned();
     let (body, boundary_tools_prepared) = super::multi_agent_transport::ingress(
@@ -766,7 +1109,7 @@ async fn prepare_rebuilt(
     })
     .await?;
     context.start_rebuild_generation(&plan);
-    let request = RouteRequest {
+    let mut request = RouteRequest {
         model: plan.body["model"].as_str().unwrap_or_default().to_owned(),
         session_id: context.session_id.clone(),
         thread_id: context.thread_id.clone(),
@@ -779,11 +1122,14 @@ async fn prepare_rebuilt(
         image_input: image_input(&plan.body),
         excluded_account_ids: excluded,
         requires_permit: true,
-        required_capabilities: super::capabilities::collect(&plan.body, false),
+        required_capabilities: super::capabilities::collect(&plan.body, compact),
         capability_fallback_from,
         auxiliary: websocket.then(|| "responses.websocket".to_owned()),
     };
-    let selected = route(state, caller, request.clone()).await?;
+    let allow_local_reselect = request.target_account_id.is_none()
+        && request.capability_fallback_from.is_none()
+        && local_quota_references_are_clean(&plan.headers, &plan.body, true);
+    let selected = route_skipping_local_quota(state, caller, &mut request, allow_local_reselect).await?;
     if selected.wire_api != super::contract::WireApi::Responses {
         return Err(ServiceError::new(
             503,
@@ -800,14 +1146,16 @@ async fn prepare_rebuilt(
         selected,
         request,
         None,
-        false,
+        compact,
         false,
         boundary_tools_prepared,
     )
     .await?;
-    next.source_headers = original_headers.clone();
-    next.source_body = original_body.clone();
-    next.rebuild_plan = Some(plan);
+    if !compact {
+        next.source_headers = original_headers.clone();
+        next.source_body = original_body.clone();
+        next.rebuild_plan = Some(plan);
+    }
     next.rebuild_applied = true;
     Ok(next)
 }
@@ -861,10 +1209,22 @@ pub(super) async fn observe_event(
     }
     let identity = state.identity.clone();
     let binding = prepared.binding.clone();
-    let event = event.clone();
+    let owned_event = event.clone();
     let replay = (event["type"] == "response.incomplete")
         .then(|| prepared.rebuild_plan.as_ref().map(|plan| plan.body.clone())).flatten();
-    super::blocking::run_tracked(state, move || identity.observe_event_with_partial_history(&binding, &event, replay.as_ref())).await
+    let signature_scope = (prepared.route.wire_api == super::contract::WireApi::Chat
+        && (matches!(kind, Some("response.completed" | "response.done")) || event["output"].is_array()))
+        .then(|| super::anthropic_search_cache::scope(prepared))
+        .flatten();
+    super::blocking::run_tracked(state, move || {
+        identity.observe_event_with_partial_history(&binding, &owned_event, replay.as_ref())?;
+        if let Some(scope) = signature_scope {
+            identity.remember_chat_tool_signatures(&scope, &owned_event)?;
+        }
+        Ok(())
+    }).await?;
+    state.reasoning_proofs.remember(prepared, event);
+    Ok(())
 }
 
 async fn inspect_mode(
@@ -919,7 +1279,8 @@ pub(super) async fn prepare_control(
     }
     let mut inspected = body.clone();
     inspected.as_object_mut().unwrap().remove("previous_response_id");
-    let context = inspect_mode(state, caller, incoming, &inspected, false).await?;
+    let mut context = inspect_mode(state, caller, incoming, &inspected, false).await?;
+    context.restrict_session_mapping(next.route.uses_codex_session_mapping());
     let mut wire = super::execution::within(state, state.host.prepare_body(caller, &next.route, incoming, body.clone(), false, false)).await?;
     let fields = wire.as_object().unwrap().keys().cloned().collect::<std::collections::HashSet<_>>();
     let identity = state.identity.clone();
@@ -935,6 +1296,10 @@ pub(super) async fn prepare_control(
     super::multi_agent_transport::prepare(&mut next, &mut wire)?;
     let endpoint = next.route.websocket_endpoint.as_ref().map_or(next.route.base_url.as_str(), |endpoint| endpoint.base_url.as_str());
     super::codex_wire::normalize_steering(&mut wire, next.route.chatgpt, endpoint);
+    next.reasoning_ceiling_proof = super::reasoning_policy::check_dispatch_with_parent(
+        state, caller, &next.route, &body, &wire, super::contract::WireApi::Responses,
+        parent.reasoning_ceiling_proof,
+    ).await?;
     next.multi_agent_context.inherit_plaintext(&prior_context);
     next.multi_agent_context.optimized_namespace |= prior_context.optimized_namespace;
     next.body = wire;
@@ -947,14 +1312,16 @@ pub(super) async fn prepare_control(
 }
 
 async fn refresh_route(state: &AppState, prepared: &mut Prepared, force_refresh: bool) -> Result<(), ServiceError> {
-    prepared.execution = prepared.execution.renew_open();
-    let execution = prepared.execution.clone();
+    let execution = prepared.execution.renew_open();
     execution
+        .clone()
         .run(super::execution::prepare(
             state,
             refresh_inner(state, prepared, force_refresh),
         ))
-        .await
+        .await?;
+    prepared.execution = execution;
+    Ok(())
 }
 
 async fn refresh_inner(state: &AppState, prepared: &mut Prepared, force_refresh: bool) -> Result<(), ServiceError> {
@@ -1054,9 +1421,10 @@ async fn rewrite_body_inner(
 async fn rewrite_with_context(
     state: &AppState,
     prepared: &Prepared,
-    context: RequestIdentity,
+    mut context: RequestIdentity,
     mut body: Value,
 ) -> Result<(Value, HeaderMap, Binding), ServiceError> {
+    let mapping_enabled = context.restrict_session_mapping(prepared.route.uses_codex_session_mapping());
     body["model"] = Value::String(prepared.route.model.clone());
     apply_grok_thinking(
         &prepared.route,
@@ -1079,7 +1447,18 @@ async fn rewrite_with_context(
     let store = state.identity.clone();
     let account = prepared.route.continuity_id().to_owned();
     let owner = prepared.route.owner_id.clone();
-    let mut headers = prepared.headers.clone();
+    // Rewriting already-mapped headers maps Session-Id a second time. Build
+    // the same logical header projection as finalize, keeping fresh route
+    // credentials and the caller's deliberate session/cache alias intact.
+    let incoming = prepared.replay_headers();
+    let mut headers = outbound_headers(incoming);
+    if !mapping_enabled {
+        for (name, marker) in super::websocket::ROUTING_HEADERS {
+            if incoming.contains_key(marker) { headers.remove(name); }
+        }
+    }
+    headers.extend(prepared.route.headers.clone());
+    super::server::forward_remote_scope_headers(incoming, &prepared.route, &mut headers);
     let (mut body, mut headers, binding) = super::blocking::run_prepared(state, move || {
         let binding = store.rewrite(&context, &account, &owner, &mut headers, &mut body)?;
         Ok((body, headers, binding))
@@ -1089,12 +1468,50 @@ async fn rewrite_with_context(
     body["model"] = Value::String(prepared.route.model.clone());
     if prepared.route.chatgpt_plan {
         super::chatgpt_plan_wire::adapt_service_tier(&mut body);
-    } else if body.get("service_tier").is_none() {
-        if let Some(tier) = &prepared.route.default_service_tier {
-            body["service_tier"] = Value::String(tier.clone());
-        }
+    } else {
+        apply_route_service_tier(&mut body, &prepared.source_headers, prepared.route.default_service_tier.as_ref());
     }
     Ok((body, headers, binding))
+}
+
+fn apply_route_service_tier(body: &mut Value, incoming: &HeaderMap, policy: Option<&super::contract::RouteServiceTier>) {
+    use crate::modules::codex_speed::{CLIENT_SERVICE_TIER_HEADER, CLIENT_SERVICE_TIER_VALUE};
+    use super::contract::RouteServiceTier;
+
+    // Codex omits the wire field for Standard, even when the app-server
+    // received an explicit default. The managed profile already chose a tier.
+    let client_controls_tier = incoming.get(CLIENT_SERVICE_TIER_HEADER)
+        .is_some_and(|value| value == CLIENT_SERVICE_TIER_VALUE);
+    match policy {
+        Some(RouteServiceTier::MemberOverride(speed)) => {
+            body["service_tier"] = Value::String(speed.service_tier().unwrap_or("default").into());
+        }
+        Some(RouteServiceTier::Default(tier)) if !client_controls_tier && body.get("service_tier").is_none() => {
+            body["service_tier"] = Value::String(tier.clone());
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn member_speed_overrides_the_client_but_the_gateway_default_does_not() {
+    use super::contract::RouteServiceTier;
+    use crate::models::codex::CodexAppSpeed;
+    use crate::modules::codex_speed::{CLIENT_SERVICE_TIER_HEADER, CLIENT_SERVICE_TIER_VALUE};
+    use serde_json::json;
+    let mut headers = HeaderMap::new();
+    headers.insert(CLIENT_SERVICE_TIER_HEADER, CLIENT_SERVICE_TIER_VALUE.parse().unwrap());
+    let default = RouteServiceTier::Default("priority".into());
+    let mut body = json!({});
+    apply_route_service_tier(&mut body, &headers, Some(&default));
+    assert_eq!(body, json!({}));
+    apply_route_service_tier(&mut body, &HeaderMap::new(), Some(&default));
+    assert_eq!(body["service_tier"], "priority");
+    for (speed, tier) in [(CodexAppSpeed::Standard, "default"), (CodexAppSpeed::Fast, "priority"), (CodexAppSpeed::Ultrafast, "ultrafast")] {
+        apply_route_service_tier(&mut body, &headers, Some(&RouteServiceTier::MemberOverride(speed)));
+        assert_eq!(body["service_tier"], tier);
+    }
 }
 
 fn apply_grok_thinking(
@@ -1149,7 +1566,24 @@ pub(super) async fn retry_other_account(
     state: &AppState,
     prepared: &mut Prepared,
 ) -> Result<(), ServiceError> {
-    prepared.execution = prepared.execution.renew_open();
+    let execution = prepared.execution.renew_open();
+    execution
+        .clone()
+        .run(super::execution::prepare(
+            state,
+            retry_other_account_inner(state, prepared),
+        ))
+        .await?;
+    prepared.execution = execution;
+    Ok(())
+}
+
+/// The local quota gate has not sent a request. Keep the current opening budget
+/// rather than granting a new attempt budget to each locally rejected account.
+pub(super) async fn retry_local_quota_account(
+    state: &AppState,
+    prepared: &mut Prepared,
+) -> Result<(), ServiceError> {
     let execution = prepared.execution.clone();
     execution
         .run(super::execution::prepare(
@@ -1182,6 +1616,7 @@ async fn retry_other_account_inner(
             excluded,
             prepared.request.capability_fallback_from.clone(),
             prepared.request.auxiliary.as_deref() == Some("responses.websocket"),
+            false,
         )
         .await?;
         inherit_capability_trace(prepared, &mut next);
@@ -1253,19 +1688,24 @@ async fn retry_other_account_inner(
 pub(super) async fn retry_cooldown_round(
     state: &AppState,
     prepared: &mut Prepared,
+    excluded: Vec<String>,
 ) -> Result<(), ServiceError> {
-    let execution = prepared.execution.clone();
+    let execution = prepared.execution.renew_open();
     execution
+        .clone()
         .run(super::execution::prepare(
             state,
-            retry_cooldown_round_inner(state, prepared),
+            retry_cooldown_round_inner(state, prepared, excluded),
         ))
-        .await
+        .await?;
+    prepared.execution = execution;
+    Ok(())
 }
 
 async fn retry_cooldown_round_inner(
     state: &AppState,
     prepared: &mut Prepared,
+    excluded: Vec<String>,
 ) -> Result<(), ServiceError> {
     if prepared.request.capability_fallback_from.is_some() {
         return Err(ServiceError::new(
@@ -1283,16 +1723,17 @@ async fn retry_cooldown_round_inner(
             &prepared.source_headers,
             &prepared.source_body,
             prepared.rebuild_plan.clone().unwrap(),
-            Vec::new(),
+            excluded,
             prepared.request.capability_fallback_from.clone(),
             prepared.request.auxiliary.as_deref() == Some("responses.websocket"),
+            false,
         )
         .await?;
         return Ok(());
     }
     prepared.route.permit = None;
     let mut next = if let Some(mut image_request) = prepared.image_route_request.clone() {
-        image_request.excluded_account_ids.clear();
+        image_request.excluded_account_ids = excluded;
         image_request.preferred_account_id = pinned.clone();
         let selected = super::execution::within(
             state,
@@ -1324,7 +1765,7 @@ async fn retry_cooldown_round_inner(
             &prepared.source_headers,
             prepared.source_body.clone(),
             pinned.as_deref(),
-            Vec::new(),
+            excluded,
             prepared.request.capability_fallback_from.clone(),
             prepared.compact,
             prepared.request.auxiliary.as_deref() == Some("responses.websocket"),
@@ -1456,13 +1897,14 @@ mod tests {
         apply_grok_thinking(&route, &json!({"model":"custom(high)"}), &mut body, false).unwrap();
         assert_eq!(body, original, "unknown OAuth capability is not inferred");
         route.model = "gpt-5.6-luna".into();
-        assert!(apply_grok_thinking(
+        apply_grok_thinking(
             &route,
             &json!({"model":"gpt-5.6-luna(minimal)"}),
             &mut body,
-            false
+            false,
         )
-        .is_err());
+        .unwrap();
+        assert_eq!(body["reasoning"]["effort"], "minimal");
     }
     #[test]
     fn xai_thinking_requires_verified_route_and_keeps_history_in_both_protocols() {

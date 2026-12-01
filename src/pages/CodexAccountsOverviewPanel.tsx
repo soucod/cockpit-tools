@@ -1,13 +1,17 @@
 import { requestCodexOfficialAuthorizationManagement } from "../utils/codexAccountServiceNavigation";
 import { Fragment, useEffect, useRef, useState } from "react";
+import { CodexResetHistory } from '../components/codex/CodexResetHistory';
 import { createPortal } from "react-dom";
 import { useModalScrollLock } from "../hooks/useModalScrollLock";
+import { useEscCloseTopmost } from "../hooks/useEscClose";
+import { useCodexTagGroupLayout } from "../hooks/useCodexTagGroupLayout";
+import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 import "./CodexAccountDialogs.css";
-import { Plus, RefreshCw, Upload, Trash2, X, Globe, Power, Copy, Check, Play, Pause, RotateCw, CircleAlert, Info, Rows3, LayoutGrid, List, Search, ArrowDownWideNarrow, ArrowUp, ArrowDown, GripVertical, Clock, Tag, Eye, EyeOff, BookOpen, FileText, ExternalLink, FolderOpen, FolderPlus, LogOut, Terminal, ChevronDown } from "lucide-react";
+import { Plus, RefreshCw, Upload, Trash2, X, Globe, Power, Copy, Check, Play, RotateCw, CircleAlert, Info, Rows3, LayoutGrid, List, Search, ArrowDownWideNarrow, ArrowUp, ArrowDown, GripVertical, Clock, Tag, Eye, EyeOff, BookOpen, FileText, ExternalLink, FolderOpen, FolderPlus, LogOut, Terminal, ChevronDown } from "lucide-react";
 import * as codexLocalAccessService from "../services/codexLocalAccessService";
 import { TagEditModal } from "../components/TagEditModal";
 import { ExportJsonModal } from "../components/ExportJsonModal";
-import { ModalErrorMessage } from "../components/ModalErrorMessage";
+import { ModalErrorMessage, useModalErrorState } from "../components/ModalErrorMessage";
 import { PaginationControls } from "../components/PaginationControls";
 import { PlatformGroupTabs } from "../components/PlatformGroupTabs";
 import { AccountGroupModal, AddToGroupModal } from "../components/AccountGroupModal";
@@ -26,17 +30,23 @@ import type { CodexExportFormat } from "../utils/codexExportFormats";
 import type { CodexAccountsViewProps } from "./CodexAccountsView";
 import { CodexAddAccountDialog } from "./CodexAddAccountDialog";
 import { useCodexPelicanStore } from "../stores/useCodexPelicanStore";
-import { CodexRecycleBinModal } from "../components/CodexRecycleBinModal";
+import { AccountRecycleJob } from "../components/AccountRecycleJob";
+import { AccountRecycleBinModal } from "../components/AccountRecycleBinModal";
 import { emitAccountsChanged } from "../utils/accountSyncEvents";
 import { PELICAN_GROUPS_CHANGED } from "../components/codex/pelican/PelicanResults";
+import { filterCodexSavedProviders } from "./codexAccountsControllerModel";
 
 
 /** 渲染 CodexAccountsView 的 activeTab === "overview" 业务面板。 */
 export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
+  const { message: hideEntryError, scrollKey: hideEntryErrorScrollKey, set: setHideEntryError } =
+    useModalErrorState();
   const {
     accountNoteCopiedKey,
     accountNoteError,
     accountNoteErrorScrollKey,
+    accountNoteReadStatus,
+    retryAccountNoteRead,
     accountNoteFieldErrors,
     accountNoteMailPreview,
     accountNoteMailPreviewError,
@@ -137,7 +147,7 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
     handleCustomSortDragStart,
     handleDismissBatchImportTask,
     handleExport,
-    handleKillLocalAccessPort,
+    openLocalAccessPortRecovery,
     handleEnterGroup,
     handleLeaveGroup,
     handleLocalAccessAddressKindChange,
@@ -315,6 +325,44 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
     updateActiveAccountNoteForm,
     viewMode,
   } = props;
+  const tagLayout = useCodexTagGroupLayout(paginatedGroupedAccounts, availableTags);
+  const renderTagGroupHeader = (groupKey: string, totalCount: number, index: number) => {
+    const collapsed = tagLayout.isCollapsed(groupKey);
+    const moveUp = t("common.shared.sort.moveUp");
+    const moveDown = t("common.shared.sort.moveDown");
+    const before = tagLayout.visible[index - 1];
+    const after = tagLayout.visible[index + 1];
+    return (
+      <div
+        className={`tag-group-header${tagLayout.dropTarget === groupKey ? " tag-group-drop-target" : ""}`}
+        data-codex-tag-group={groupKey}
+      >
+        <span className="tag-group-grip" aria-hidden="true"
+          title={t("common.shared.sort.dragToReorder")}
+          onPointerDown={(event) => tagLayout.startDrag(event, groupKey)}
+          onPointerMove={tagLayout.dragOver}
+          onPointerUp={tagLayout.drop}
+          onPointerCancel={tagLayout.endDrag}
+          onLostPointerCapture={tagLayout.endDrag}>
+          <GripVertical size={15} />
+        </span>
+        <button type="button" className="btn btn-secondary tag-group-toggle"
+          aria-expanded={!collapsed} onClick={() => tagLayout.toggle(groupKey)}>
+          <ChevronDown size={15} className={collapsed ? "tag-group-chevron-collapsed" : undefined} aria-hidden="true" />
+          <span className="tag-group-title">{resolveGroupLabel(groupKey)}</span>
+          <span className="tag-group-count">{totalCount}</span>
+        </button>
+        <button type="button" className="btn btn-icon" title={moveUp} aria-label={moveUp}
+          disabled={!before} onClick={() => before && tagLayout.move(groupKey, before.groupKey)}>
+          <ArrowUp size={14} aria-hidden="true" />
+        </button>
+        <button type="button" className="btn btn-icon" title={moveDown} aria-label={moveDown}
+          disabled={!after} onClick={() => after && tagLayout.move(groupKey, after.groupKey)}>
+          <ArrowDown size={14} aria-hidden="true" />
+        </button>
+      </div>
+    );
+  };
   const noteMfaInputRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (!activeAccountNoteMode || !accountNoteFieldErrors.twoFactorSecret) return;
@@ -324,6 +372,15 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
     });
     return () => window.cancelAnimationFrame(frame);
   }, [activeAccountNoteMode, accountNoteFieldErrors.twoFactorSecret]);
+  const quickSwitchDialogRef = useRef<HTMLDivElement>(null);
+  useEscCloseTopmost(Boolean(quickSwitchAccountId), closeQuickSwitchModal, quickSwitchDialogRef);
+  const [quickSwitchProviderSearch, setQuickSwitchProviderSearch] = useState("");
+  const visibleQuickSwitchProviders = filterCodexSavedProviders(managedProviders, quickSwitchProviderSearch);
+  useEffect(() => {
+    setQuickSwitchProviderSearch("");
+  }, [quickSwitchAccountId]);
+  const resetCreditDialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(resetCreditDialogRef, Boolean(resetCreditConfirmAccount));
   const [recycleBinOpen, setRecycleBinOpen] = useState(false);
   const recycleBinButton = (
     <button type="button" className="btn btn-secondary" onClick={() => setRecycleBinOpen(true)}>
@@ -335,10 +392,10 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
     window.addEventListener(PELICAN_GROUPS_CHANGED, reload);
     return () => window.removeEventListener(PELICAN_GROUPS_CHANGED, reload);
   }, [reloadCodexGroups]);
-  useModalScrollLock(Boolean(quickSwitchAccountId));
+  useModalScrollLock(Boolean(quickSwitchAccountId || resetCreditConfirmAccount));
   return (
         <>
-          {recycleBinOpen && <CodexRecycleBinModal
+          {recycleBinOpen && <AccountRecycleBinModal
             onClose={() => setRecycleBinOpen(false)}
             maskAccountText={maskAccountText}
             onRestored={async () => {
@@ -470,14 +527,32 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                       />
                       <span>{t("accounts.groupByTag", "按标签分组展示")}</span>
                     </label>
-                    {tagFilter.length > 0 && (
-                      <button
-                        type="button"
-                        className="tag-filter-clear"
-                        onClick={clearTagFilter}
-                      >
-                        {t("accounts.clearFilter", "清空筛选")}
-                      </button>
+                    {(availableTags.length > 0 || tagFilter.length > 0) && (
+                      <div className="tag-filter-actions">
+                        {availableTags.length > 0 && (
+                          <button
+                            type="button"
+                            className="tag-filter-action-btn"
+                            disabled={availableTags.every((tag) => tagFilter.includes(tag))}
+                            onClick={() => {
+                              availableTags.forEach((tag) => {
+                                if (!tagFilter.includes(tag)) toggleTagFilterValue(tag);
+                              });
+                            }}
+                          >
+                            {t("common.selectAll", "全选")}
+                          </button>
+                        )}
+                        {tagFilter.length > 0 && (
+                          <button
+                            type="button"
+                            className="tag-filter-clear"
+                            onClick={clearTagFilter}
+                          >
+                            {t("accounts.clearFilter", "清空筛选")}
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
                 )}
@@ -514,7 +589,7 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                     "切换排序方向",
                   )}
                 >
-                  {sortDirection === "desc" ? "⬇" : "⬆"}
+                  {sortDirection === "desc" ? <ArrowDown size={15} /> : <ArrowUp size={15} />}
                 </button>
               )}
             </div>
@@ -578,7 +653,7 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
           </div>
 
           {(overviewAccounts.length > 0 || codexGroups.length > 0) && (
-            <div className="codex-overview-selection-bar account-selection-toolbar has-middle">
+            <div className="codex-overview-selection-bar account-selection-toolbar has-middle codex-overview-account-toolbar">
               <div className="codex-overview-selection-left">
                 <label className="codex-overview-select-all">
                   <input
@@ -593,7 +668,7 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                   <>
                     <span className="codex-overview-selected-count">
                       {t(
-                        "codex.apiService.customRoutingSelected",
+                        "codex.localAccess.customRoutingSelected",
                         "已选 {{count}}",
                       ).replace("{{count}}", String(selected.size))}
                     </span>
@@ -785,91 +860,14 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
           ) : (
             <>
               {batchDeleteJob && (
-                <div className="codex-batch-delete-job">
-                  <div className="codex-batch-delete-job__head">
-                    <div>
-                      <strong>{t("common.recycleBin.move")}</strong>
-                      <span>
-                        {t("codex.batchDelete.summary", {
-                          completed: batchDeleteJob.completed,
-                          total: batchDeleteJob.total,
-                          failed: batchDeleteJob.failed,
-                        })}
-                      </span>
-                    </div>
-                    <span
-                      className={`codex-batch-delete-job__status ${batchDeleteJob.status}`}
-                    >
-                      {t(`codex.batchDelete.${batchDeleteJob.status}`)}
-                    </span>
-                  </div>
-                  <div className="codex-batch-delete-job__progress">
-                    <span
-                      style={{
-                        width: `${Math.min(
-                          100,
-                          Math.round(
-                            (batchDeleteJob.completed /
-                              Math.max(1, batchDeleteJob.total)) *
-                              100,
-                          ),
-                        )}%`,
-                      }}
-                    />
-                  </div>
-                  {batchDeleteJob.errors.length > 0 && (
-                    <div className="codex-batch-delete-job__errors">
-                      {batchDeleteJob.errors.slice(0, 5).map((item) => (
-                        <span key={`${item.accountId}-${item.error}`}>
-                          {item.accountId}: {item.error}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  <div className="codex-batch-delete-job__actions">
-                    {batchDeleteJob.status === "running" && (
-                      <button
-                        className="btn btn-secondary"
-                        onClick={handlePauseBatchDelete}
-                        disabled={batchDeleteBusy}
-                      >
-                        <Pause size={14} />
-                        <span>{t("codex.batchDelete.pause")}</span>
-                      </button>
-                    )}
-                    {batchDeleteJob.status === "paused" && (
-                      <button
-                        className="btn btn-primary"
-                        onClick={handleResumeBatchDelete}
-                        disabled={batchDeleteBusy}
-                      >
-                        <Play size={14} />
-                        <span>{t("codex.batchDelete.resume")}</span>
-                      </button>
-                    )}
-                    {batchDeleteJob.status === "failed" &&
-                      batchDeleteJob.failed > 0 && (
-                        <button
-                          className="btn btn-secondary"
-                          onClick={handleRetryFailedBatchDelete}
-                          disabled={batchDeleteBusy}
-                        >
-                          <RotateCw size={14} />
-                          <span>{t("codex.batchDelete.retryFailed")}</span>
-                        </button>
-                      )}
-                    {batchDeleteJob.status !== "running" && (
-                      <button
-                        className="btn btn-secondary"
-                        onClick={handleClearBatchDelete}
-                        disabled={batchDeleteBusy}
-                      >
-                        <X size={14} />
-                        <span>{t("codex.batchDelete.clear")}</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
+                <AccountRecycleJob
+                  batchDeleteJob={batchDeleteJob}
+                  batchDeleteBusy={batchDeleteBusy}
+                  handlePauseBatchDelete={handlePauseBatchDelete}
+                  handleResumeBatchDelete={handleResumeBatchDelete}
+                  handleRetryFailedBatchDelete={handleRetryFailedBatchDelete}
+                  handleClearBatchDelete={handleClearBatchDelete}
+                />
               )}
               {batchImportSessionId &&
                 !batchImportOpen &&
@@ -944,6 +942,13 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                     </div>
                   </div>
                 )}
+              {groupByTag && tagLayout.visible.length > 0 && (
+                <div className="tag-group-toolbar">
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={tagLayout.toggleAll}>
+                    {t(tagLayout.allCollapsed ? "common.expandAll" : "common.collapseAll")}
+                  </button>
+                </div>
+              )}
               {overviewLayoutMode === "compact" ? (
                 <>
                   {inlineFolderCards && (
@@ -953,20 +958,13 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                   )}
                   {groupByTag ? (
                     <div className="tag-group-list">
-                      {paginatedGroupedAccounts.map(
-                        ({ groupKey, items, totalCount }) => (
+                      {tagLayout.visible.map(
+                        ({ groupKey, items, totalCount }, index) => (
                           <div key={groupKey} className="tag-group-section">
-                            <div className="tag-group-header">
-                              <span className="tag-group-title">
-                                {resolveGroupLabel(groupKey)}
-                              </span>
-                              <span className="tag-group-count">
-                                {totalCount}
-                              </span>
-                            </div>
-                            <div className="codex-compact-list">
+                            {renderTagGroupHeader(groupKey, totalCount, index)}
+                            {!tagLayout.isCollapsed(groupKey) && <div className="codex-compact-list">
                               {renderCompactRows(items, groupKey)}
-                            </div>
+                            </div>}
                           </div>
                         ),
                       )}
@@ -1013,20 +1011,13 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                         </div>
                       )}
                       <div className="tag-group-list">
-                        {paginatedGroupedAccounts.map(
-                          ({ groupKey, items, totalCount }) => (
+                        {tagLayout.visible.map(
+                          ({ groupKey, items, totalCount }, index) => (
                             <div key={groupKey} className="tag-group-section">
-                              <div className="tag-group-header">
-                                <span className="tag-group-title">
-                                  {resolveGroupLabel(groupKey)}
-                                </span>
-                                <span className="tag-group-count">
-                                  {totalCount}
-                                </span>
-                              </div>
-                              <div className="tag-group-grid codex-accounts-grid">
+                              {renderTagGroupHeader(groupKey, totalCount, index)}
+                              {!tagLayout.isCollapsed(groupKey) && <div className="tag-group-grid codex-accounts-grid">
                                 {renderGridCards(items, groupKey)}
-                              </div>
+                              </div>}
                             </div>
                           ),
                         )}
@@ -1076,22 +1067,15 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                         </tr>
                       </thead>
                       <tbody>
-                        {paginatedGroupedAccounts.map(
-                          ({ groupKey, items, totalCount }) => (
+                        {tagLayout.visible.map(
+                          ({ groupKey, items, totalCount }, index) => (
                             <Fragment key={groupKey}>
                               <tr className="tag-group-row">
                                 <td colSpan={6}>
-                                  <div className="tag-group-header">
-                                    <span className="tag-group-title">
-                                      {resolveGroupLabel(groupKey)}
-                                    </span>
-                                    <span className="tag-group-count">
-                                      {totalCount}
-                                    </span>
-                                  </div>
+                                  {renderTagGroupHeader(groupKey, totalCount, index)}
                                 </td>
                               </tr>
-                              {renderTableRows(items, groupKey)}
+                              {!tagLayout.isCollapsed(groupKey) && renderTableRows(items, groupKey)}
                             </Fragment>
                           ),
                         )}
@@ -1167,6 +1151,7 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
           {quickSwitchAccountId && createPortal(
             <div className="modal-overlay codex-account-dialog-overlay">
               <div
+                ref={quickSwitchDialogRef}
                 className="modal-content codex-add-modal codex-api-key-edit-modal codex-account-dialog"
                 onClick={(e) => e.stopPropagation()}
               >
@@ -1221,21 +1206,38 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                           </span>
                         </div>
                       ) : (
-                        <div className="api-provider-chip-list">
-                          {managedProviders.map((provider) => (
-                            <button
-                              key={provider.id}
-                              className={`api-provider-chip ${quickSwitchProviderId === provider.id ? "active" : ""}`}
-                              onClick={() =>
-                                handleSelectQuickSwitchProvider(provider.id)
-                              }
-                              type="button"
+                        <>
+                          <div className="search-box codex-saved-provider-search">
+                            <Search size={16} className="search-icon" aria-hidden="true" />
+                            <input
+                              type="search"
+                              value={quickSwitchProviderSearch}
+                              onChange={(event) => setQuickSwitchProviderSearch(event.target.value)}
+                              placeholder={t("codex.modelProviders.searchSavedProviders")}
+                              aria-label={t("codex.modelProviders.searchSavedProviders")}
                               disabled={quickSwitchSubmitting}
-                            >
-                              <span>{provider.name}</span>
-                            </button>
-                          ))}
-                        </div>
+                            />
+                          </div>
+                          {visibleQuickSwitchProviders.length > 0 ? (
+                            <div className="api-provider-chip-list">
+                              {visibleQuickSwitchProviders.map((provider) => (
+                                <button
+                                  key={provider.id}
+                                  className={`api-provider-chip ${quickSwitchProviderId === provider.id ? "active" : ""}`}
+                                  onClick={() => handleSelectQuickSwitchProvider(provider.id)}
+                                  type="button"
+                                  disabled={quickSwitchSubmitting}
+                                >
+                                  <span>{provider.name}</span>
+                                </button>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="section-desc" role="status">
+                              {t("codex.modelProviders.noMatchingSavedProviders")}
+                            </div>
+                          )}
+                        </>
                       )}
                     </div>
 
@@ -1251,6 +1253,10 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                           <SingleSelectDropdown
                             className="codex-managed-api-key-select"
                             value={quickSwitchApiKeyId}
+                            search={{
+                              label: t("codex.modelProviders.existingApiKeysSearch"),
+                              emptyLabel: t("common.shared.noMatch.desc"),
+                            }}
                             options={selectedQuickSwitchProvider.apiKeys.map(
                               (item) => ({
                                 value: item.id,
@@ -1351,13 +1357,10 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                 <div className="modal-header">
                   <div>
                     <h2>
-                      {t("codex.sort.customModalTitle", "自定义账号排序")}
+                      {t("common.shared.sort.customModalTitle")}
                     </h2>
                     <p className="codex-custom-sort-modal-desc">
-                      {t(
-                        "codex.sort.customModalDesc",
-                        "拖动账号或使用上下按钮调整展示顺序。",
-                      )}
+                      {t("common.shared.sort.customModalDesc")}
                     </p>
                   </div>
                   <button
@@ -1422,14 +1425,8 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                               onMouseDown={(event) =>
                                 handleCustomSortDragStart(event, account.id)
                               }
-                              title={t(
-                                "codex.sort.customDragHandle",
-                                "拖拽排序",
-                              )}
-                              aria-label={t(
-                                "codex.sort.customDragHandle",
-                                "拖拽排序",
-                              )}
+                              title={t("common.shared.sort.dragToReorder")}
+                              aria-label={t("common.shared.sort.dragToReorder")}
                             >
                               <GripVertical size={16} />
                             </button>
@@ -1489,8 +1486,8 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                                 moveCustomSortAccount(account.id, "up")
                               }
                               disabled={index === 0}
-                              title={t("codex.sort.customMoveUp", "上移")}
-                              aria-label={t("codex.sort.customMoveUp", "上移")}
+                              title={t("common.shared.sort.moveUp")}
+                              aria-label={t("common.shared.sort.moveUp")}
                             >
                               <ArrowUp size={14} />
                             </button>
@@ -1501,11 +1498,8 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                                 moveCustomSortAccount(account.id, "down")
                               }
                               disabled={index === customSortAccounts.length - 1}
-                              title={t("codex.sort.customMoveDown", "下移")}
-                              aria-label={t(
-                                "codex.sort.customMoveDown",
-                                "下移",
-                              )}
+                              title={t("common.shared.sort.moveDown")}
+                              aria-label={t("common.shared.sort.moveDown")}
                             >
                               <ArrowDown size={14} />
                             </button>
@@ -1521,7 +1515,7 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                     onClick={resetCustomSortOrder}
                   >
                     <RotateCw size={14} />
-                    {t("codex.sort.customReset", "重置自定义顺序")}
+                    {t("common.shared.sort.customReset")}
                   </button>
                   <button
                     className="btn btn-primary"
@@ -1723,6 +1717,7 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                     className="modal-close"
                     onClick={() => {
                       if (localAccessHideSubmitting) return;
+                      setHideEntryError(null);
                       setShowLocalAccessHideConfirm(false);
                     }}
                     aria-label={t("common.close", "关闭")}
@@ -1767,24 +1762,28 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                       </span>
                     </div>
                   </div>
+                  <ModalErrorMessage message={hideEntryError} scrollKey={hideEntryErrorScrollKey} />
                 </div>
                 <div className="modal-footer">
                   <button
                     className="btn btn-secondary"
-                    onClick={() => setShowLocalAccessHideConfirm(false)}
+                    onClick={() => {
+                      setHideEntryError(null);
+                      setShowLocalAccessHideConfirm(false);
+                    }}
                     disabled={localAccessHideSubmitting}
                   >
-                    {t("common.cancel", "取消")}
+                    {props.localAccessEntryVisible ? t("common.cancel") : t("common.close")}
                   </button>
-                  <button
+                  {props.localAccessEntryVisible && <button
                     className="btn btn-danger"
-                    onClick={() => void confirmHideLocalAccessEntry()}
+                    onClick={() => void confirmHideLocalAccessEntry(setHideEntryError)}
                     disabled={localAccessHideSubmitting}
                   >
                     {localAccessHideSubmitting
                       ? t("common.processing", "处理中...")
                       : t("common.confirm", "确认")}
-                  </button>
+                  </button>}
                 </div>
               </div>
             </div>
@@ -1882,6 +1881,11 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
           {resetCreditConfirmAccount && (
             <div className="modal-overlay codex-reset-credit-confirm-overlay">
               <div
+                ref={resetCreditDialogRef}
+                tabIndex={-1}
+                role="dialog"
+                aria-modal="true"
+                aria-label={t('codex.quota.resetCreditDialogTitle')}
                 className="modal codex-reset-credit-confirm-modal"
                 onClick={(event) => event.stopPropagation()}
               >
@@ -1939,7 +1943,7 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                       </span>
                     </div>
                   )}
-                  <div className="codex-reset-credit-confirm-details">
+                  <CodexResetHistory key={resetCreditConfirmAccount.id} accountId={resetCreditConfirmAccount.id}>
                     <div className="codex-reset-credit-confirm-details-title">
                       {t("codex.quota.resetCreditDetailsTitle", "重置次数明细")}
                     </div>
@@ -1980,7 +1984,7 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                         {t("codex.quota.resetCreditNoRecords", "暂无重置记录")}
                       </div>
                     )}
-                  </div>
+                  </CodexResetHistory>
                   <ModalErrorMessage
                     message={resetCreditConfirmError}
                     scrollKey={resetCreditConfirmErrorScrollKey}
@@ -1988,6 +1992,14 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                   />
                 </div>
                 <div className="modal-footer codex-reset-credit-confirm-footer">
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={closeResetCreditConfirmModal}
+                    disabled={isResetCreditConfirmSubmitting}
+                  >
+                    {t("common.cancel", "取消")}
+                  </button>
                   <button
                     type="button"
                     className="btn btn-primary codex-reset-credit-confirm-action"
@@ -2173,6 +2185,7 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
           />
 
           {activeAccountNoteMode &&
+            !(props.accountNotePausedForReauth && props.showAddModal) &&
             createPortal(
               <div className="modal-overlay">
                 <div
@@ -2195,6 +2208,8 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                       message={accountNoteError}
                       scrollKey={accountNoteErrorScrollKey}
                     />
+                    {accountNoteReadStatus === 'loading' && <p role="status">{t('common.loading')}</p>}
+                    {accountNoteReadStatus === 'ready' && <>
                     <p className="codex-account-note-desc">
                       {t("codex.accountNote.desc", {
                         account: maskAccountText(activeAccountNoteDisplayName),
@@ -2288,6 +2303,23 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                         </div>
                       )}
                     </div>
+                    {props.reauthorizeAccountNoteEmail && !props.showAddModal && (
+                      <div className="codex-account-note-field">
+                        <small className="codex-account-note-field-hint">
+                          {t("codex.accountNote.refreshEmailHint")}
+                        </small>
+                        <div>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            onClick={props.reauthorizeAccountNoteEmail}
+                            disabled={activeAccountNoteSaving}
+                          >
+                            {t("common.reauthorize")}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                     {activeAccountUsesPersonalAccessToken ? (
                       <label className="codex-account-note-field">
                         <span>
@@ -2853,6 +2885,7 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                         rows={4}
                       />
                     </label>
+                    </>}
                   </div>
                   <div className="modal-footer">
                     <button
@@ -2864,12 +2897,12 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
                     </button>
                     <button
                       className="btn btn-primary"
-                      onClick={() => void handleSubmitAccountNote()}
-                      disabled={activeAccountNoteSaving}
+                      onClick={accountNoteReadStatus === 'failed' ? retryAccountNoteRead : () => void handleSubmitAccountNote()}
+                      disabled={activeAccountNoteSaving || accountNoteReadStatus === 'loading'}
                     >
                       {activeAccountNoteSaving
                         ? t("common.saving", "保存中...")
-                        : t("common.save", "保存")}
+                        : accountNoteReadStatus === 'failed' ? t('common.retry') : t("common.save", "保存")}
                     </button>
                   </div>
                 </div>
@@ -3009,7 +3042,7 @@ export function CodexAccountsOverviewPanel(props: CodexAccountsViewProps) {
             }
             onRotateApiKey={handleRotateLocalAccessApiKey}
             onRestartSidecar={handleRestartLocalAccessSidecar}
-            onKillPort={handleKillLocalAccessPort}
+            onRequestPortRecovery={openLocalAccessPortRecovery}
             onToggleEnabled={handleToggleLocalAccessEnabled}
             onRecoverAccounts={handleRecoverLocalAccessAccounts}
             healthActionBusy={localAccessHealthActionBusy}

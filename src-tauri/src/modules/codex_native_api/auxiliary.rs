@@ -37,7 +37,7 @@ pub(super) async fn http(State(state): State<Arc<AppState>>, request: Request) -
         .unwrap_or_else(IntoResponse::into_response)
 }
 async fn handle(state: Arc<AppState>, request: Request) -> Result<Response, ServiceError> {
-    let mut tracker = Some(state.begin()?);
+    let mut tracker = Some(state.begin_with_peer(super::server::request_peer(request.extensions()))?);
     let result = handle_tracked(state, request, &mut tracker).await;
     if let (Err(error), Some(tracker)) = (&result, tracker.as_mut()) {
         tracker.fail(error).await;
@@ -73,6 +73,16 @@ async fn handle_tracked(
         ));
     }
     let headers = request.headers().clone();
+    // The Desktop bridge maps AVAS creation to /v1/live. Validate its
+    // original target here before selecting or contacting an upstream.
+    if let Some(target) = headers.get("x-cockpit-voice-target") {
+        if path != "/v1/live"
+            || request.method() != axum::http::Method::POST
+            || target.as_bytes() != b"/wham/realtime/calls?intent=quicksilver&architecture=avas"
+        {
+            return Err(invalid("Unsupported Desktop voice request target"));
+        }
+    }
     let mime = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -81,7 +91,7 @@ async fn handle_tracked(
     let mut stop = state.stop.clone();
     let bytes = tokio::select! {
         _=stop.wait()=>return Err(stopping_error()),
-        result=tokio::time::timeout_at(audio_deadline.unwrap_or_else(|| Instant::now() + state.options.request_timeout),to_bytes(request.into_body(),if is_audio(&path) {state.options.max_upload_bytes.min(26 * 1024 * 1024)} else {state.options.max_body_bytes}))=>result.map_err(|_|ServiceError::new(408,"request_body_timeout","Request body timed out"))?.map_err(super::request_body::read_error)?,
+        result=tokio::time::timeout_at(audio_deadline.unwrap_or_else(|| Instant::now() + state.options.body_timeout()),to_bytes(request.into_body(),if is_audio(&path) {state.options.max_upload_bytes.min(26 * 1024 * 1024)} else {state.options.max_body_bytes}))=>result.map_err(|_|ServiceError::new(408,"request_body_timeout","Request body timed out"))?.map_err(super::request_body::read_error)?,
     };
     let bytes = super::http::decode_body_with_limit(
         &state,
@@ -199,7 +209,7 @@ async fn handle_prepared(
         if route.chatgpt && !audio.native {
             let bytes = read_until_limited(&state, response, audio_deadline, if status.is_success() { 4 * 1024 * 1024 } else { usize::MAX }).await?;
             if !status.is_success() {
-                capture_auxiliary_error(tracker, status.as_u16(), &response_headers, &bytes);
+                capture_auxiliary_error(tracker, status.as_u16(), &response_headers, &bytes, false);
                 tracker
                     .complete(
                         status.as_u16(),
@@ -246,6 +256,7 @@ async fn handle_prepared(
             route,
             audio_deadline,
             usize::MAX,
+            false,
         );
     }
     if path.ends_with("/alpha/search") {
@@ -273,6 +284,9 @@ async fn handle_prepared(
         object.remove("prompt_cache_key");
         object.remove("prompt_cache_retention");
         let mapped = rewrite(&state, &auth, &route, &identity_headers, &mut body).await?;
+        if !route.chatgpt && !model.is_empty() && !route.model.is_empty() {
+            body["model"] = json!(route.model);
+        }
         if search_id.is_some() {
             body["id"] = json!(mapped
                 .get("session-id")
@@ -299,6 +313,7 @@ async fn handle_prepared(
                 .take()
                 .expect("HTTP request tracker is present"),
             route,
+            true,
         );
     }
     if path.ends_with("/hangup") {
@@ -345,6 +360,7 @@ async fn handle_prepared(
                 .take()
                 .expect("HTTP request tracker is present"),
             route,
+            false,
         );
     }
     let mut body =
@@ -413,7 +429,7 @@ async fn handle_prepared(
     let mut response_headers = response.headers().clone();
     let bytes = read(&state, response).await?;
     if !status.is_success() {
-        capture_auxiliary_error(tracker, status.as_u16(), &response_headers, &bytes);
+        capture_auxiliary_error(tracker, status.as_u16(), &response_headers, &bytes, false);
     }
     if status.is_success() {
         let id = response_headers
@@ -471,7 +487,7 @@ pub(super) async fn websocket(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Result<Response, ServiceError> {
-    let mut tracker = Some(state.begin()?);
+    let mut tracker = Some(state.begin_with_peer(super::server::request_peer(request.extensions()))?);
     let result = websocket_tracked(state, request, &mut tracker).await;
     if let (Err(error), Some(tracker)) = (&result, tracker.as_mut()) {
         tracker.fail(error).await;
@@ -579,6 +595,7 @@ async fn websocket_tracked(
                     url.as_str(),
                     mapped,
                     state.options.max_body_bytes,
+                    policy.websocket_fragment_timeout,
                     remaining_open.min(policy.websocket_connect_timeout),
                     state.stop.clone(),
                     |headers| {
@@ -742,9 +759,9 @@ fn auth_headers(incoming: &HeaderMap, route: &Route) -> Result<HeaderMap, Servic
     let mut headers = outbound_headers(incoming);
     headers.remove(header::CONTENT_TYPE);
     // Realtime uses x-session-id; normalize it through the shared identity map.
-    if let Some(value) = headers.remove("x-session-id") {
-        if !headers.contains_key("session-id") {
-            headers.insert("session-id", value);
+    if route.uses_codex_session_mapping() {
+        if let Some(value) = headers.remove("x-session-id") {
+            headers.entry("session-id").or_insert(value);
         }
     }
     headers.extend(route.headers.clone());
@@ -911,6 +928,7 @@ async fn send_until(
             tracker.begin_attempt("http");
             tracker.upstream_headers(request.headers());
             tracker.check_quota_before_send()?;
+            tracker.quota_request_started();
             client.execute(request).await.map_err(|error| {
                 ServiceError::new(502,"upstream_unavailable","Unable to connect to upstream")
                     .with_upstream_not_sent(error.is_connect() || error.is_builder())
@@ -1053,13 +1071,16 @@ async fn rewrite_realtime_message(
             // Direct/sideband WebSockets preserve the authorized client model.
             // The Codex model mapping belongs only to WebRTC call bootstrap.
         }
-        if let Some(id) = session.get("id").cloned() {
+        if let Some(id) = session
+            .get("id")
+            .filter(|_| route.uses_codex_session_mapping())
+            .cloned()
+        {
             let mut metadata = json!({"client_metadata":{"session_id":id}});
             let headers = rewrite(state, auth, route, &HeaderMap::new(), &mut metadata).await?;
-            session["id"] = json!(headers
-                .get("session-id")
-                .and_then(|value| value.to_str().ok())
-                .ok_or_else(|| invalid("Invalid Realtime session id"))?);
+            if let Some(mapped) = headers.get("session-id").and_then(|value| value.to_str().ok()) {
+                session["id"] = json!(mapped);
+            }
         }
     }
     Ok(())
@@ -1070,8 +1091,9 @@ fn stream_response(
     response: reqwest::Response,
     tracker: RequestTracker,
     route: Route,
+    alpha_search: bool,
 ) -> Result<Response, ServiceError> {
-    stream_response_until(state, response, tracker, route, None, 32 * 1024 * 1024)
+    stream_response_until(state, response, tracker, route, None, 32 * 1024 * 1024, alpha_search)
 }
 fn stream_response_until(
     state: Arc<AppState>,
@@ -1080,6 +1102,7 @@ fn stream_response_until(
     route: Route,
     deadline: Option<Instant>,
     limit: usize,
+    alpha_search: bool,
 ) -> Result<Response, ServiceError> {
     // The downstream body is polled after the preparation task-local scope ends.
     // Capture its absolute total budget now, including time spent selecting an account.
@@ -1166,6 +1189,7 @@ fn stream_response_until(
                             status.as_u16(),
                             &error_headers,
                             &body,
+                            alpha_search,
                         );
                     }
                     tracker
@@ -1211,6 +1235,7 @@ fn capture_auxiliary_error(
     status: u16,
     headers: &HeaderMap,
     bytes: &[u8],
+    alpha_search: bool,
 ) {
     let value = serde_json::from_slice::<Value>(bytes)
         .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(bytes).into_owned()));
@@ -1229,5 +1254,13 @@ fn capture_auxiliary_error(
     {
         tracker.capture_response_error(Some("cloudflare challenge"), false);
         tracker.capture_request_fault(false);
+    } else if alpha_search
+        && status == 403
+        && value["detail"].as_str().is_some_and(|detail| {
+            detail.trim().eq_ignore_ascii_case("Literature search is unavailable.")
+        })
+    {
+        tracker.capture_response_error(value["detail"].as_str(), false);
+        tracker.capture_request_fault(true);
     }
 }

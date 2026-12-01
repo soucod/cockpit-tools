@@ -1,4 +1,6 @@
 //! Synthetic loopback coverage: rebuilding creates a new generation, never transfers state.
+#[path = "context_rebuild_local_quota_tests.rs"]
+mod local_quota_tests;
 use crate::modules::codex_native_api::{
     contract::*, identity::IdentityStore, start, Handle, Options,
 };
@@ -20,7 +22,7 @@ use std::{
     collections::VecDeque,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -36,6 +38,7 @@ enum Step {
     RawEvents(Vec<Value>),
     HttpOverload,
     HttpRateLimit,
+    HttpTokenRevoked,
     SseOverload,
     Hold(&'static str),
 }
@@ -57,11 +60,27 @@ struct TestHost {
     oauth: AtomicBool,
     passthrough: AtomicBool,
     removed_a: AtomicBool,
+    missing_owner_status: AtomicU16,
+    immediate_sse: AtomicBool,
+    capacity_recovery_checks: Mutex<Option<usize>>,
+    local_quota_preparation_denied: Mutex<Vec<String>>,
+    local_quota_send_denied: Mutex<Vec<String>>,
+    local_quota_send_checks: Mutex<Vec<String>>,
+    local_quota_allow_first_check: AtomicBool,
     selections: Mutex<Vec<RouteRequest>>,
     failures: Mutex<Vec<(String, u16)>>,
     reports: Mutex<Vec<RequestReport>>,
 }
 impl Host for TestHost {
+    fn check_quota_before_send(&self, account: &str) -> Result<(), ServiceError> {
+        self.local_quota_send_checks.lock().unwrap().push(account.into());
+        if self.local_quota_send_denied.lock().unwrap().iter().any(|id| id == account)
+            && !self.local_quota_allow_first_check.swap(false, Ordering::SeqCst)
+        {
+            return Err(ServiceError::new(429, "quota_reserved", "Synthetic local quota reserve"));
+        }
+        Ok(())
+    }
     fn authorize<'a>(&'a self, bearer: &'a str) -> BoxFuture<'a, Result<Caller, ServiceError>> {
         Box::pin(async move {
             Ok(Caller {
@@ -77,12 +96,36 @@ impl Host for TestHost {
     ) -> BoxFuture<'a, Result<Route, ServiceError>> {
         Box::pin(async move {
             self.selections.lock().unwrap().push(request.clone());
+            let candidates: &[&str] = match request.model.as_str() {
+                "provider-a-model" => &["a"],
+                "provider-b-model" => &["b"],
+                _ => &["a", "b"],
+            };
+            {
+                let mut recovery = self.capacity_recovery_checks.lock().unwrap();
+                if let Some(checks) = recovery.as_mut() {
+                    if *checks < 2 && request.excluded_account_ids.iter().any(|id| id == "a") {
+                        *checks += 1;
+                        return Err(ServiceError::new(503, "no_available_account", "Backup is still unavailable"));
+                    }
+                    if *checks == 2 && request.preferred_account_id.as_deref() == Some("a") {
+                        *checks += 1;
+                        return Err(ServiceError::new(429, "account_busy", "Original account is busy"));
+                    }
+                }
+            }
             let account = if let Some(preferred) = request.preferred_account_id.as_deref() {
-                if preferred == "a" && self.removed_a.load(Ordering::SeqCst) {
+                if !candidates.contains(&preferred)
+                    || (preferred == "a" && self.removed_a.load(Ordering::SeqCst))
+                {
                     return Err(ServiceError::new(
-                        503,
+                        if candidates.contains(&preferred) {
+                            self.missing_owner_status.load(Ordering::SeqCst)
+                        } else {
+                            409
+                        },
                         "account_binding_unavailable",
-                        "Synthetic account A removed",
+                        "No authorized route for the original owner and requested model",
                     ));
                 }
                 if request
@@ -98,8 +141,9 @@ impl Host for TestHost {
                 }
                 preferred
             } else {
-                ["a", "b"]
-                    .into_iter()
+                candidates
+                    .iter()
+                    .copied()
                     .find(|candidate| {
                         !(*candidate == "a" && self.removed_a.load(Ordering::SeqCst))
                             && !request
@@ -111,6 +155,10 @@ impl Host for TestHost {
                         ServiceError::new(503, "no_available_account", "Synthetic pool exhausted")
                     })?
             };
+            if self.local_quota_preparation_denied.lock().unwrap().iter().any(|id| id == account) {
+                return Err(ServiceError::new(429, "quota_reserved", "Synthetic local preparation reserve")
+                    .with_local_rejected_account(account));
+            }
             Ok(Route {
                 continuity_account_id: None,
                 installation_profile: Some(installation_profile(account)),
@@ -147,8 +195,12 @@ impl Host for TestHost {
     }
     fn execution_policy(&self) -> BoxFuture<'_, Result<ExecutionPolicy, ServiceError>> {
         Box::pin(async {
+            let continuous = self.capacity_recovery_checks.lock().unwrap().is_some();
             Ok(ExecutionPolicy {
                 account_switch_rebuild: self.enabled.load(Ordering::SeqCst),
+                immediate_sse: self.immediate_sse.load(Ordering::SeqCst),
+                continuous_overload_retry: continuous,
+                websocket_heartbeat: if continuous { Duration::from_millis(100) } else { Duration::ZERO },
                 credential_retries: 0,
                 status_retries: 0,
                 send_retries: 0,
@@ -244,8 +296,13 @@ async fn upstream_http(
     match step {
         Step::CipherReject { http, prefix } => encrypted_reasoning_tests::rejection(&request, http, prefix),
         Step::RawEvents(events) => sse(events),
-        Step::HttpOverload => (StatusCode::SERVICE_UNAVAILABLE,Json(json!({"error":{"type":"server_error","code":"server_error","message":"Synthetic overloaded"}}))).into_response(),
+        Step::HttpOverload => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, "60")],
+            Json(json!({"error":{"type":"server_error","code":"server_error","message":"Synthetic overloaded"}})),
+        ).into_response(),
         Step::HttpRateLimit => (StatusCode::TOO_MANY_REQUESTS,Json(json!({"error":{"type":"usage_limit_reached","code":"usage_limit_reached","message":"Synthetic quota exhausted"}}))).into_response(),
+        Step::HttpTokenRevoked => (StatusCode::UNAUTHORIZED,Json(json!({"error":{"type":"authentication_error","code":"token_revoked","message":"Synthetic token revoked"}}))).into_response(),
         Step::SseOverload => sse(vec![json!({"type":"error","status_code":503,"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Synthetic overloaded"}})]),
         Step::CompleteItems(id,items) => {
             let response=json!({"id":id,"status":"completed","output":items});
@@ -345,6 +402,7 @@ impl Fixture {
         let app = Router::new()
             .route("/a/responses", post(upstream_http).get(upstream_ws))
             .route("/b/responses", post(upstream_http).get(upstream_ws))
+            .route("/b/responses/compact", post(upstream_http))
             .with_state(upstream.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -358,6 +416,13 @@ impl Fixture {
             oauth: AtomicBool::new(false),
             passthrough: AtomicBool::new(false),
             removed_a: AtomicBool::new(false),
+            missing_owner_status: AtomicU16::new(503),
+            immediate_sse: AtomicBool::new(false),
+            capacity_recovery_checks: Mutex::new(None),
+            local_quota_preparation_denied: Mutex::new(vec![]),
+            local_quota_send_denied: Mutex::new(vec![]),
+            local_quota_send_checks: Mutex::new(vec![]),
+            local_quota_allow_first_check: AtomicBool::new(false),
             selections: Mutex::new(vec![]),
             failures: Mutex::new(vec![]),
             reports: Mutex::new(vec![]),
@@ -441,15 +506,19 @@ fn identity(sent: &Sent) -> (Value, Value) {
     )
 }
 fn assert_fresh(source: &Sent, rebuilt: &Sent, expected: Value) {
-    assert_ne!(identity(source), identity(rebuilt));
-    assert_ne!(
+    assert_eq!(identity(source), identity(rebuilt));
+    assert_eq!(
         source.headers.get("session-id"),
         rebuilt.headers.get("session-id")
     );
-    assert_ne!(
+    assert_eq!(
         source.headers.get("thread-id"),
         rebuilt.headers.get("thread-id")
     );
+    assert_rebuilt_request(rebuilt, expected);
+}
+
+fn assert_rebuilt_request(rebuilt: &Sent, expected: Value) {
     assert!(rebuilt.body.get("previous_response_id").is_none());
     assert!(!rebuilt.headers.contains_key("x-codex-turn-state"));
     assert!(rebuilt.body["client_metadata"]
@@ -571,8 +640,8 @@ async fn context_rebuild_a_b_a_uses_new_a_generation_and_does_not_reassign_old_c
             .collect::<Vec<_>>(),
         vec!["a", "a", "b", "b", "a"]
     );
-    assert_ne!(identity(&sent[0]), identity(&sent[4]));
-    assert_ne!(identity(&sent[2]), identity(&sent[4]));
+    assert_eq!(identity(&sent[0]), identity(&sent[4]));
+    assert_eq!(identity(&sent[2]), identity(&sent[4]));
     assert_fresh(
         &sent[3],
         &sent[4],
@@ -592,6 +661,86 @@ async fn context_rebuild_a_b_a_uses_new_a_generation_and_does_not_reassign_old_c
     for (previous, account) in [("a-root", "a"), ("b-rebuilt", "b"), ("a-again", "a")] {
         fixture.assert_owner(previous, account);
     }
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn cross_provider_model_switch_rebuilds_for_legacy_compact_and_continues_on_new_model() {
+    let compact_output = json!({"type":"compaction","encrypted_content":"synthetic-compaction"});
+    let fixture = Fixture::new(
+        true,
+        vec![Step::Complete("a-root", None)],
+        vec![
+            Step::CompleteItems("b-compact", vec![compact_output.clone()]),
+            Step::CompleteItems("b-compact-full", vec![compact_output]),
+            Step::Complete("b-reply", None),
+        ],
+    )
+    .await;
+    let mut request = body(vec![message("user", "first")], None, false);
+    request["model"] = json!("provider-a-model");
+    let response = fixture.post(&request, None).await;
+    assert_eq!(response.status(), 200);
+    response.bytes().await.unwrap();
+
+    let expected = json!([
+        message("user", "first"),
+        message("assistant", "answer-a-root"),
+        message("user", "prompt on provider B"),
+    ]);
+    let mut request = body(vec![message("user", "prompt on provider B")], Some("a-root"), false);
+    request["model"] = json!("provider-b-model");
+    let post_compact = |request: &Value| {
+        client()
+            .post(format!("http://{}/v1/responses/compact", fixture.handle.addr))
+            .bearer_auth("synthetic-caller")
+            .json(request)
+            .send()
+    };
+    fixture.host.local_quota_preparation_denied.lock().unwrap().push("a".into());
+    let mut same_model = request.clone();
+    same_model["model"] = json!("provider-a-model");
+    let reserved = post_compact(&same_model).await.unwrap();
+    assert_eq!(reserved.status(), 429);
+    assert_eq!(reserved.json::<Value>().await.unwrap()["error"]["code"], "quota_reserved");
+    assert_eq!(fixture.sent().len(), 1);
+    fixture.host.local_quota_preparation_denied.lock().unwrap().clear();
+
+    let response = post_compact(&request).await.unwrap();
+    let status = response.status();
+    let output = response.text().await.unwrap();
+    assert_eq!(status, 200, "{output}");
+
+    // Compaction must not replace the active generation or transfer A's response ID.
+    assert_eq!(fixture.active().unwrap().0, "a");
+    fixture.assert_owner("a-root", "a");
+    Connection::open(fixture.path()).unwrap()
+        .execute("DELETE FROM native_rebuild_checkpoints_v1 WHERE response = 'a-root'", [])
+        .unwrap();
+    let rejected = post_compact(&request).await.unwrap();
+    assert_eq!(rejected.status(), 409);
+    assert_eq!(rejected.json::<Value>().await.unwrap()["error"]["code"], "account_binding_unavailable");
+    assert_eq!(fixture.sent().len(), 2);
+
+    request.as_object_mut().unwrap().remove("previous_response_id");
+    request["input"] = expected.clone();
+    let response = post_compact(&request).await.unwrap();
+    let status = response.status();
+    let output = response.text().await.unwrap();
+    assert_eq!(status, 200, "{output}");
+    assert_eq!(fixture.active().unwrap().0, "a");
+    let response = fixture.post(&request, None).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.json::<Value>().await.unwrap()["id"], "b-reply");
+    let sent = fixture.sent();
+    assert_eq!(sent.len(), 4);
+    for request in &sent[1..] {
+        assert_eq!(request.account, "b");
+        assert_eq!(request.body["model"], "provider-b-model");
+        assert_rebuilt_request(request, expected.clone());
+    }
+    assert_eq!(fixture.active().unwrap().0, "b");
+    fixture.assert_owner("b-reply", "b");
     fixture.finish().await;
 }
 
@@ -722,9 +871,7 @@ async fn context_rebuild_cache_miss_reasoning_and_agent_cipher_keep_original_a_p
         // durable response/cipher ownership must remain available on A.
         Connection::open(fixture.path())
             .unwrap()
-            .execute_batch(
-                "DELETE FROM native_rebuild_checkpoints_v1; DELETE FROM native_rebuild_history_v1;",
-            )
+            .execute_batch("DELETE FROM native_rebuild_checkpoints_v1;")
             .unwrap();
         let checkpoints: i64 = Connection::open(fixture.path())
             .unwrap()
@@ -761,6 +908,43 @@ async fn context_rebuild_cache_miss_reasoning_and_agent_cipher_keep_original_a_p
         fixture.assert_owner("a-root", "a");
         fixture.finish().await;
     }
+}
+
+#[tokio::test]
+async fn context_rebuild_full_inline_input_rebinds_across_providers_after_turn_state_pin() {
+    let fixture = Fixture::new(
+        true,
+        vec![Step::Complete("a-root", None)],
+        vec![Step::Complete("b-reply", None)],
+    )
+    .await;
+    let mut request = body(vec![message("user", "first")], None, false);
+    request["model"] = json!("provider-a-model");
+    let response = fixture.post(&request, None).await;
+    assert_eq!(response.status(), 200);
+    response.bytes().await.unwrap();
+
+    let expected = json!([
+        message("user", "first"),
+        message("assistant", "answer-a-root"),
+        message("user", "switch to provider B"),
+    ]);
+    let mut request = body(vec![message("user", "switch to provider B")], None, false);
+    request["model"] = json!("provider-b-model");
+    request["input"] = expected.clone();
+    let response = fixture
+        .post(&request, Some("synthetic-state-a-root"))
+        .await;
+    let status = response.status();
+    let output = response.text().await.unwrap();
+    assert_eq!(status, 200, "{output}");
+    let sent = fixture.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].account, "b");
+    assert_eq!(sent[1].body["input"], expected);
+    assert_eq!(fixture.active().unwrap().0, "b");
+    fixture.assert_owner("b-reply", "b");
+    fixture.finish().await;
 }
 
 #[tokio::test]
@@ -904,6 +1088,59 @@ async fn context_rebuild_only_replays_tool_history_after_call_and_result_are_pai
 }
 
 #[tokio::test]
+async fn context_rebuild_websocket_keeps_tool_turn_connected_until_backup_recovers() {
+    let call = json!({"type":"function_call","name":"lookup","call_id":"synthetic-lookup","arguments":"{}","status":"completed"});
+    let result = json!({"type":"function_call_output","call_id":"synthetic-lookup","output":"synthetic result"});
+    let fixture = Fixture::new(
+        true,
+        vec![Step::Complete("a-root", Some(call.clone())), Step::SseOverload],
+        vec![Step::Complete("b-recovered", None)],
+    ).await;
+    fixture.host.passthrough.store(true, Ordering::SeqCst);
+    *fixture.host.capacity_recovery_checks.lock().unwrap() = Some(0);
+    let mut socket = fixture.socket().await;
+    let user_message = message("user", "run lookup");
+    ws_send(&mut socket, body(vec![user_message.clone()], None, true)).await;
+    assert_eq!(ws_event(&mut socket, "response.completed").await["response"]["id"], "a-root");
+    ws_send(&mut socket, body(vec![result.clone()], Some("a-root"), true)).await;
+
+    let (response, heartbeats) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut heartbeats = 0;
+        loop {
+            match socket.next().await.unwrap().unwrap() {
+                Message::Ping(_) => {
+                    if fixture.sent().len() == 2 {
+                        heartbeats += 1;
+                    }
+                    socket.flush().await.unwrap();
+                }
+                Message::Text(text) => {
+                    let event: Value = serde_json::from_str(&text).unwrap();
+                    match event["type"].as_str() {
+                        Some("error" | "response.failed") => panic!("Unexpected WS error: {event}"),
+                        Some("response.completed") => break (event, heartbeats),
+                        _ => {}
+                    }
+                }
+                Message::Close(frame) => panic!("Client connection closed during recovery: {frame:?}"),
+                _ => {}
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(response["response"]["id"], "b-recovered");
+    assert!(heartbeats >= 2, "Expected heartbeats while the original request waited");
+    assert_eq!(*fixture.host.capacity_recovery_checks.lock().unwrap(), Some(3));
+    let sent = fixture.sent();
+    assert_eq!(sent.iter().map(|item| item.account.as_str()).collect::<Vec<_>>(), ["a", "a", "b"]);
+    assert_fresh(&sent[1], &sent[2], json!([
+        user_message, message("assistant", "answer-a-root"), call, result
+    ]));
+    socket.close(None).await.unwrap();
+    drop(socket);
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn context_rebuild_upstream_websocket_overload_rebuilds_then_reuses_b_generation() {
     let fixture = Fixture::new(
         true,
@@ -1038,8 +1275,14 @@ mod opaque_tests;
 #[path = "context_rebuild_host_results_tests.rs"]
 mod host_results_tests;
 
+#[path = "context_rebuild_agent_browser_tests.rs"]
+mod agent_browser_tests;
+
 #[path = "context_rebuild_codex_app_failover_tests.rs"]
 mod codex_app_failover_tests;
+
+#[path = "context_rebuild_notify_results_tests.rs"]
+mod notify_results_tests;
 
 #[path = "context_rebuild_output_evidence_tests.rs"]
 mod output_evidence_tests;

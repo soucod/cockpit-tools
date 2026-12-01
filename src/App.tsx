@@ -1,8 +1,15 @@
+import { CLI_PATH_LABELS, isCliPathApp, readCliLaunchPath, saveCliLaunchPath, type CliPathApp } from './utils/cliLaunchPath';
+import { APP_PATH_LABELS, INSTANCE_START_COMMANDS, LAUNCH_ONLY_COMMANDS, isLaunchPathApp, readMissingLaunchPathApp, type LaunchPathApp } from './utils/appLaunchPath';
+import { useWorkbuddyAiAccountStore } from './stores/useWorkbuddyAiAccountStore';
+import { useZcodeAccountStore } from './stores/useZcodeAccountStore';
+import { useT3codeAccountStore } from './stores/useT3codeAccountStore';
+import { hydrateDurableUiSettings } from './utils/durableUiSettings';
 import { CodexAccountServiceHost } from './components/codex/CodexAccountServiceHost';
 import { AppBackground } from './components/AppBackground';
+import { LinuxWindowTitlebar } from './components/layout/LinuxWindowTitlebar';
 import { CodexPathRecoveryDialog } from './components/codex/CodexPathRecoveryDialog';
 import { recoverLegacyCodexPath } from './utils/codexPathRecoveryEvents';
-import { listenSafely as listen } from "./utils/tauriEventListener";
+import { listenSafely as listen, subscribeTauriEvent } from "./utils/tauriEventListener";
 import {
   Suspense,
   lazy,
@@ -32,15 +39,15 @@ import { CodexPelicanHost } from './components/codex/pelican/CodexPelicanHost';
 import { AnnouncementHost } from './components/AnnouncementCenter';
 import { TopCenterPromoBanner } from './components/TopCenterPromoBanner';
 import type { QuickSettingsType } from './components/QuickSettingsPopover';
-import { requestCodexRequestLogsNavigation } from './utils/codexRequestLogsNavigation';
-import { isMainWindowNavigablePage, type Page } from './types/navigation';
+import { useMainWindowNavigation } from './hooks/useMainWindowNavigation';
+import type { Page } from './types/navigation';
 import type { TopRightAd } from './types/topRightAd';
 import { useAutoRefresh } from './hooks/useAutoRefresh';
 import { useCodexQuotaSync } from './hooks/useCodexQuotaSync';
 import { useEasterEggTrigger } from './hooks/useEasterEggTrigger';
 import { useGlobalModal } from './hooks/useGlobalModal';
 import { changeLanguage, getCurrentLanguage, normalizeLanguage, syncLanguage } from './i18n';
-import { useAccountStore } from './stores/useAccountStore';
+import { refreshAfterAntigravityDeletion, useAccountStore } from './stores/useAccountStore';
 import { useCodexAccountStore } from './stores/useCodexAccountStore';
 import { useClaudeAccountStore } from './stores/useClaudeAccountStore';
 import { useGitHubCopilotAccountStore } from './stores/useGitHubCopilotAccountStore';
@@ -50,14 +57,17 @@ import { useCursorAccountStore } from './stores/useCursorAccountStore';
 import { useGrokAccountStore } from './stores/useGrokAccountStore';
 import { useCodebuddyAccountStore } from './stores/useCodebuddyAccountStore';
 import { useCodebuddyCnAccountStore } from './stores/useCodebuddyCnAccountStore';
+import { formatQoderError } from './utils/qoderErrors';
 import { useQoderAccountStore } from './stores/useQoderAccountStore';
+import { useQoderCnAccountStore } from './stores/useQoderCnAccountStore';
 import { useTraeAccountStore } from './stores/useTraeAccountStore';
 import { useWorkbuddyAccountStore } from './stores/useWorkbuddyAccountStore';
+import { useMinimaxCodeAccountStore } from './stores/useMinimaxCodeAccountStore';
 import { useZedAccountStore } from './stores/useZedAccountStore';
 import { useSideNavLayoutStore } from './stores/useSideNavLayoutStore';
 import { usePlatformLayoutStore } from './stores/usePlatformLayoutStore';
 import { initializeClassicSidebar } from './utils/classicSidebarStartup';
-import { getAntigravityRuntimeTarget, resolveAntigravityStartupTarget, setAntigravityRuntimeTarget } from './utils/antigravityRuntimeTarget';
+import { antigravityAppPathTarget, getAntigravityRuntimeTarget, normalizeAntigravityRuntimeTarget, resolveAntigravityStartupTarget, setAntigravityRuntimeTarget } from './utils/antigravityRuntimeTarget';
 import { useTopRightAdStore } from './stores/useTopRightAdStore';
 import { useSponsorStore } from './stores/useSponsorStore';
 import { useRemoteConfigStore } from './stores/useRemoteConfigStore';
@@ -84,7 +94,7 @@ import {
   UPDATE_CHECK_RETRY_DELAYS_MS,
   UPDATE_DOWNLOAD_RETRY_DELAYS_MS,
 } from './utils/updaterRetry';
-import { loadWakeupOfficialLsVersionMode } from './utils/wakeupOfficialLsVersion';
+import { initializeAntigravityWakeupState } from './services/antigravityWakeupStateService';
 import { UpdatePromptPolicy } from './utils/updatePromptPolicy';
 import { createUpdaterDownloadProgress } from './utils/updaterDownloadProgress';
 import {
@@ -98,13 +108,16 @@ import {
   USER_MEMORY_FLAGS,
 } from './utils/userMemory';
 import {
-  clearLegacyWorkbuddyAutoCheckinLogs,
-  getWorkbuddyAutoCheckinConfig,
-  migrateWorkbuddyAutoCheckinConfigAsync,
+  getWorkbuddyAutoCheckinConfigAsync,
+  stageWorkbuddyAutoCheckinLegacyLogs,
 } from './services/workbuddyAutoCheckinService';
+import { getMinimaxCodeAutoCheckinConfigAsync } from './services/minimaxCodeAutoCheckinService';
+import { getTraeAutoCheckinConfigAsync } from './services/traeAutoCheckinService';
 import { prepareCodexLocalAccessForRestart } from './services/codexLocalAccessService';
 import { applyReducedMotion } from './utils/reducedMotion';
+import { initLocalTimeZone } from './utils/localTimeZone';
 import { isCodexInstanceAccountConflict } from './utils/codexInstanceLaunchConflict';
+import { resolveUpdateApplyFailureMessage, type UpdateApplyFailureStage } from './utils/updateApplyFailureMessage';
 import {
   applyWebviewUiScale,
   isUiScaleResetKey,
@@ -115,7 +128,11 @@ import {
   UI_SCALE_DEFAULT,
 } from './utils/uiScale';
 import {
+  ACCOUNTS_CHANGED_EVENT,
+  type AccountSyncEventPayload,
+  emitAccountsChanged,
   emitActivePlatformFocus,
+  isAntigravityDeletionRefresh,
   resolvePlatformIdFromPage,
 } from './utils/accountSyncEvents';
 
@@ -124,6 +141,11 @@ const DashboardPage = lazy(() =>
 );
 const AccountsPage = lazy(() =>
   import('./pages/AccountsPage').then((module) => ({ default: module.AccountsPage })),
+);
+const AntigravityTokenUsagePage = lazy(() =>
+  import('./pages/AntigravityTokenUsagePage').then((module) => ({
+    default: module.AntigravityTokenUsagePage,
+  })),
 );
 const CodexAccountsPage = lazy(() =>
   import('./pages/CodexAccountsPage').then((module) => ({ default: module.CodexAccountsPage })),
@@ -160,18 +182,28 @@ const CodebuddyCnAccountsPage = lazy(() =>
 const QoderAccountsPage = lazy(() =>
   import('./pages/QoderAccountsPage').then((module) => ({ default: module.QoderAccountsPage })),
 );
+const QoderCnAccountsPage = lazy(() =>
+  import('./pages/QoderCnAccountsPage').then((module) => ({ default: module.QoderCnAccountsPage })),
+);
 const ZcodeAccountsPage = lazy(() =>
   import('./pages/ZcodeAccountsPage').then((module) => ({ default: module.ZcodeAccountsPage })),
+);
+const T3codeAccountsPage = lazy(() =>
+  import('./pages/T3codeAccountsPage').then((module) => ({ default: module.T3codeAccountsPage })),
 );
 const TraeAccountsPage = lazy(() =>
   import('./pages/TraeAccountsPage').then((module) => ({ default: module.TraeAccountsPage })),
 );
+const WorkbuddyAiAccountsPage = lazy(() => import('./pages/WorkbuddyAiAccountsPage').then(({ WorkbuddyAiAccountsPage }) => ({ default: WorkbuddyAiAccountsPage })));
 const WorkbuddyAccountsPage = lazy(() =>
   import('./pages/WorkbuddyAccountsPage').then((module) => ({ default: module.WorkbuddyAccountsPage })),
 );
+const MinimaxCodeAccountsPage = lazy(() =>
+  import('./pages/MinimaxCodeAccountsPage').then((module) => ({ default: module.MinimaxCodeAccountsPage })),
+);
 const ZedAccountsPage = lazy(() =>
   import('./pages/ZedAccountsPage').then((module) => ({ default: module.ZedAccountsPage })),
-);;
+);
 const WakeupTasksPage = lazy(() =>
   import('./pages/WakeupTasksPage').then((module) => ({ default: module.WakeupTasksPage })),
 );
@@ -221,6 +253,7 @@ const RENDERABLE_PAGE_VALUES: readonly Page[] = [
   'dashboard',
   'api-relay',
   'overview',
+  'antigravity-usage',
   'codex',
   'claude',
   'claude-cli',
@@ -233,12 +266,16 @@ const RENDERABLE_PAGE_VALUES: readonly Page[] = [
   'codebuddy',
   'codebuddy-cn',
   'qoder',
+  'qoder-cn',
   'zcode',
+  't3code',
   'trae',
   'trae-solo',
   'trae-cn',
   'trae-solo-cn',
   'workbuddy',
+  'workbuddy_ai',
+  'minimaxcode',
   'zed',
   'instances',
   'wakeup',
@@ -252,6 +289,7 @@ const RENDERABLE_PAGE_SET = new Set<string>(RENDERABLE_PAGE_VALUES);
 const TOP_PROMO_DEFAULT_EXCLUDED_PAGES: readonly Page[] = ['api-relay', 'settings'];
 const TOP_PROMO_PAGE_PLATFORM_TARGETS: Partial<Record<Page, readonly string[]>> = {
   overview: ['antigravity', 'antigravity-ide'],
+  'antigravity-usage': ['antigravity', 'antigravity-ide'],
   instances: ['antigravity', 'antigravity-ide'],
   wakeup: ['antigravity', 'antigravity-ide'],
   verification: ['antigravity', 'antigravity-ide'],
@@ -269,12 +307,15 @@ const TOP_PROMO_PAGE_PLATFORM_TARGETS: Partial<Record<Page, readonly string[]>> 
   codebuddy: ['codebuddy'],
   'codebuddy-cn': ['codebuddy-cn'],
   qoder: ['qoder'],
+  'qoder-cn': ['qoder-cn'],
   zcode: ['zcode'],
+  t3code: ['t3code'],
   trae: ['trae', 'trae-suite'],
   'trae-solo': ['trae-solo', 'trae-suite'],
   'trae-cn': ['trae-cn', 'trae-suite'],
   'trae-solo-cn': ['trae-solo-cn', 'trae-suite'],
   workbuddy: ['workbuddy'],
+  minimaxcode: ['minimaxcode'],
 };
 
 function normalizePromoTarget(value: string): string {
@@ -378,6 +419,7 @@ interface GeneralConfigLanguage {
 interface GeneralConfig extends GeneralConfigTheme, GeneralConfigLanguage {
   opencode_app_path: string;
   antigravity_app_path: string;
+  antigravity_legacy_app_path: string;
   codex_app_path: string;
   codex_launch_on_switch: boolean;
   top_right_ad_visible?: boolean;
@@ -390,6 +432,7 @@ interface GeneralConfig extends GeneralConfigTheme, GeneralConfigLanguage {
   codebuddy_app_path: string;
   codebuddy_cn_app_path: string;
   qoder_app_path: string;
+  qoder_cn_app_path: string;
   trae_app_path: string;
   trae_solo_app_path: string;
   trae_cn_app_path: string;
@@ -399,31 +442,29 @@ interface GeneralConfig extends GeneralConfigTheme, GeneralConfigLanguage {
   trae_cn_app_scan_roots: string;
   trae_solo_cn_app_scan_roots: string;
   workbuddy_app_path: string;
+  minimax_code_app_path: string;
+  workbuddy_ai_app_path: string;
+  zcode_app_path: string;
+  t3code_app_path: string;
+  minimax_code_auto_refresh_minutes: number;
+  minimax_code_region: string;
+  minimax_code_quota_alert_enabled: boolean;
+  minimax_code_quota_alert_threshold: number;
   zed_app_path: string;
 }
 
 type AppPathMissingDetail = {
-  app:
-    | 'antigravity'
-    | 'codex'
-    | 'claude'
-    | 'vscode'
-    | 'windsurf'
-    | 'kiro'
-    | 'cursor'
-    | 'codebuddy'
-    | 'codebuddy_cn'
-    | 'qoder'
-    | 'trae'
-    | 'trae_solo'
-    | 'trae_cn'
-    | 'trae_solo_cn'
-    | 'workbuddy'
-    | 'zed';
+  pathRuntimeTarget?: string;
+  invalidWorkbuddyPath?: string;
+  app: LaunchPathApp | CliPathApp;
+  resume?: () => Promise<void>;
+  cancel?: () => void;
   retry?:
+    | { kind: 'configure' | 'cli'; runtimeTarget?: undefined }
     | { kind: 'default'; runtimeTarget?: string }
+    | { kind: 'launchOnly'; runtimeTarget?: string; instanceId?: string }
     | { kind: 'instance'; instanceId?: string; runtimeTarget?: string }
-    | { kind: 'switchAccount'; accountId?: string; runtimeTarget?: string }
+    | { kind: 'switchAccount'; accountId?: string; runtimeTarget?: string; launch?: boolean }
     | { kind: 'codexCommand'; command: 'switch_codex_account' | 'codex_local_access_activate'; args: Record<string, unknown>; runtimeTarget?: undefined; instanceId?: undefined; accountId?: undefined };
 };
 
@@ -440,9 +481,6 @@ function isClaudeWindowsAppLaunchTarget(value: string): boolean {
   return trimmed.startsWith('shell:appsfolder\\') || trimmed.startsWith('shell:appsfolder/');
 }
 
-const WAKEUP_ENABLED_KEY = 'agtools.wakeup.enabled';
-const TASKS_STORAGE_KEY = 'agtools.wakeup.tasks';
-const WAKEUP_FORCE_DISABLE_MIGRATION_KEY = 'agtools.wakeup.migration.force_disable_0_8_14';
 
 function isTraePlatformApp(app: string): app is 'trae' | 'trae_solo' | 'trae_cn' | 'trae_solo_cn' {
   return app === 'trae' || app === 'trae_solo' || app === 'trae_cn' || app === 'trae_solo_cn';
@@ -513,8 +551,10 @@ type QuotaAlertPlatform =
   | 'codebuddy'
   | 'codebuddy_cn'
   | 'qoder'
+  | 'qoder_cn'
   | 'trae'
   | 'workbuddy'
+  | 'minimaxcode'
   | 'zed';
 function buildExternalImportDedupeKey(payload: {
   providerId: string;
@@ -586,6 +626,8 @@ function normalizeQuotaAlertPlatform(platform: string | undefined): QuotaAlertPl
       return 'codebuddy_cn';
     case 'qoder':
       return 'qoder';
+    case 'qoder_cn':
+      return 'qoder_cn';
     case 'trae':
     case 'trae-solo':
     case 'trae_solo':
@@ -594,6 +636,8 @@ function normalizeQuotaAlertPlatform(platform: string | undefined): QuotaAlertPl
     case 'trae-solo-cn':
     case 'trae_solo_cn':
       return 'trae';
+    case 'minimaxcode':
+      return 'minimaxcode';
     case 'zed':
       return 'zed';
     default:
@@ -626,8 +670,12 @@ function getQuotaAlertPlatformLabel(
       return t('nav.codebuddyCn', 'CodeBuddy CN');
     case 'qoder':
       return t('nav.qoder', 'Qoder');
+    case 'qoder_cn':
+      return t('nav.qoderCn', 'Qoder CN');
     case 'trae':
       return t('nav.trae', 'Trae');
+    case 'minimaxcode':
+      return t('nav.minimaxcode', 'MiniMax Code');
     case 'zed':
       return t('nav.zed', 'Zed');
     default:
@@ -657,10 +705,14 @@ function getQuotaAlertTargetPage(platform: QuotaAlertPlatform): Page {
       return 'codebuddy-cn';
     case 'qoder':
       return 'qoder';
+    case 'qoder_cn':
+      return 'qoder-cn';
     case 'trae':
       return 'trae';
     case 'workbuddy':
       return 'workbuddy';
+    case 'minimaxcode':
+      return 'minimaxcode';
     case 'zed':
       return 'zed';
     default:
@@ -668,7 +720,9 @@ function getQuotaAlertTargetPage(platform: QuotaAlertPlatform): Page {
   }
 }
 
-function getQuotaAlertQuickSettingsType(platform: QuotaAlertPlatform): QuickSettingsType {
+function getQuotaAlertQuickSettingsType(
+  platform: QuotaAlertPlatform,
+): QuickSettingsType {
   switch (platform) {
     case 'codex':
       return 'codex';
@@ -690,10 +744,14 @@ function getQuotaAlertQuickSettingsType(platform: QuotaAlertPlatform): QuickSett
       return 'codebuddy_cn';
     case 'qoder':
       return 'qoder';
+    case 'qoder_cn':
+      return 'qoder_cn';
     case 'trae':
       return 'trae';
     case 'workbuddy':
       return 'workbuddy';
+    case 'minimaxcode':
+      return 'minimaxcode';
     case 'zed':
       return 'zed';
     default:
@@ -733,12 +791,13 @@ function isWindowsPlatform(): boolean {
 
 function MainApp() {
   const { t } = useTranslation();
+  const isLinux = /^linux\b/i.test(navigator.platform);
   const sideNavLayoutMode = useSideNavLayoutStore((state) => state.mode);
   const sideNavClassicCollapsed = useSideNavLayoutStore((state) => state.classicCollapsed);
   const sideNavClassicFirstSyncDone = useSideNavLayoutStore((state) => state.classicFirstSyncDone);
   const markSideNavClassicFirstSyncDone = useSideNavLayoutStore((state) => state.markClassicFirstSyncDone);
   const syncSidebarEntriesFromDashboard = usePlatformLayoutStore((state) => state.syncSidebarEntriesFromDashboard);
-  const [page, setPage] = useState<Page>(() => {
+  const [page, setCurrentPage] = useState<Page>(() => {
     try {
       const saved = normalizeStoredActivePage(localStorage.getItem(ACTIVE_PAGE_STORAGE_KEY));
       if (saved) {
@@ -748,6 +807,13 @@ function MainApp() {
     } catch {}
     return 'dashboard';
   });
+  const applyStartupPreference = useCallback((preference?: string) => {
+    const preferred = normalizeStartupPagePreference(preference);
+    const antigravityTarget = resolveAntigravityStartupTarget(preference);
+    if (antigravityTarget) setAntigravityRuntimeTarget(antigravityTarget);
+    if (preferred !== 'last') setCurrentPage(preferred);
+  }, []);
+  const setPage = useMainWindowNavigation(setCurrentPage, applyStartupPreference);
   const isCodexSuitePage = page === 'codex' || page === 'codex-api-service';
   const [codexSuiteKeepAlive, setCodexSuiteKeepAlive] = useState(isCodexSuitePage);
   const shouldMountCodexSuite = isCodexSuitePage || codexSuiteKeepAlive;
@@ -767,6 +833,11 @@ function MainApp() {
   }, []);
 
   useEffect(() => {
+    void import('./services/mfaRecoveryService')
+      .then(({ startMfaRecovery }) => startMfaRecovery())
+      .then(() => import('./services/apiKeyFunVault'))
+      .then(({ initializeApiKeyFunVault }) => initializeApiKeyFunVault())
+      .catch(() => console.warn('[Storage] Could not initialize saved credentials'));
     void hydrateUserMemory().then((memory) => {
       const store = useSideNavLayoutStore.getState();
       if (
@@ -775,7 +846,7 @@ function MainApp() {
       ) {
         store.setHideClassicSwitchPrompt(true);
       }
-    });
+    }).catch(error => console.warn('[User memory]', error));
   }, []);
 
   useEffect(() => {
@@ -785,37 +856,12 @@ function MainApp() {
         localStorage.setItem(ACTIVE_PAGE_STORAGE_KEY, normalized);
       } else {
         localStorage.removeItem(ACTIVE_PAGE_STORAGE_KEY);
-        setPage('dashboard');
+        setCurrentPage('dashboard');
       }
     } catch (e) {
       console.warn('Failed to save active page to localStorage:', e);
     }
   }, [page]);
-
-  // 冷启动：若设置了固定启动页，则覆盖 localStorage 中的上次页面
-  useEffect(() => {
-    let disposed = false;
-    const applyStartupPagePreference = async () => {
-      try {
-        const config = await invoke<{ startup_page?: string }>('get_general_config');
-        if (disposed) {
-          return;
-        }
-        const preferred = normalizeStartupPagePreference(config.startup_page);
-        const antigravityTarget = resolveAntigravityStartupTarget(config.startup_page);
-        if (antigravityTarget) setAntigravityRuntimeTarget(antigravityTarget);
-        if (preferred !== 'last') {
-          setPage(preferred);
-        }
-      } catch (error) {
-        console.warn('Failed to apply startup page preference:', error);
-      }
-    };
-    void applyStartupPagePreference();
-    return () => {
-      disposed = true;
-    };
-  }, []);
 
   // 冷启动：根据用户配置自动恢复 Codex 代理接管状态
   useEffect(() => {
@@ -836,13 +882,22 @@ function MainApp() {
   }, [page]);
   const [showUpdateNotification, setShowUpdateNotification] = useState(false);
   const [updateNotificationKey, setUpdateNotificationKey] = useState(0);
-  const [showCloseDialog, setShowCloseDialog] = useState(false);
+  const [closeDialogTrayVisible, setCloseDialogTrayVisible] = useState<boolean | null>(null);
   const [showLogViewer, setShowLogViewer] = useState(false);
   const [showPlatformLayoutModal, setShowPlatformLayoutModal] = useState(false);
   const [platformLayoutRequestedGroupId, setPlatformLayoutRequestedGroupId] = useState<string | null>(null);
   const [showBreakout, setShowBreakout] = useState(false);
   const [hasBreakoutSession, setHasBreakoutSession] = useState(false);
   const [appPathMissing, setAppPathMissing] = useState<AppPathMissingDetail | null>(null);
+  const appPathRequests = useRef<AppPathMissingDetail[]>([]);
+  const advanceAppPathRequest = () => {
+    appPathRequests.current.shift();
+    setAppPathMissing(appPathRequests.current[0] ?? null);
+  };
+  const antigravityRecoveryTarget = normalizeAntigravityRuntimeTarget(appPathMissing?.retry?.runtimeTarget);
+  const antigravityRecoveryApp = antigravityAppPathTarget(normalizeAntigravityRuntimeTarget(
+    appPathMissing?.pathRuntimeTarget ?? antigravityRecoveryTarget,
+  ));
   const [appPathSetting, setAppPathSetting] = useState(false);
   const [appPathDetecting, setAppPathDetecting] = useState(false);
   const [appPathDraft, setAppPathDraft] = useState('');
@@ -1049,6 +1104,7 @@ function MainApp() {
     };
 
     void syncLanguageFromConfig();
+    void initLocalTimeZone();
     window.addEventListener('config-updated', syncLanguageFromConfig);
     return () => {
       disposed = true;
@@ -1276,7 +1332,7 @@ function MainApp() {
 
   useEffect(() => {
     if (sponsorModuleInitialized && page === 'api-relay' && !sponsorEntryVisible) {
-      setPage('dashboard');
+      setCurrentPage('dashboard');
     }
   }, [page, sponsorEntryVisible, sponsorModuleInitialized]);
 
@@ -1285,11 +1341,13 @@ function MainApp() {
       return;
     }
     let current = true;
-    void initializeClassicSidebar({
-      isCurrent: () => current,
+    void hydrateDurableUiSettings().then(() => initializeClassicSidebar({
+      isCurrent: () => current
+        && useSideNavLayoutStore.getState().mode === 'classic'
+        && !useSideNavLayoutStore.getState().classicFirstSyncDone,
       initialize: syncSidebarEntriesFromDashboard,
       markInitialized: markSideNavClassicFirstSyncDone,
-    });
+    })).catch(error => console.warn('[Sidebar] failed to read saved preferences:', error));
     return () => { current = false; };
   }, [
     sideNavLayoutMode,
@@ -1376,7 +1434,7 @@ function MainApp() {
   }, [t, writeUpdateLog]);
 
   const restoreCodexLocalAccessAfterRelaunchFailure = useCallback(async () => {
-    await invoke('codex_local_access_get_state').catch((error) => {
+    await invoke('codex_local_access_resume_after_failed_update').catch((error) => {
       writeUpdateLog(
         'warn',
         `应用重启失败后恢复 Codex API 服务状态失败: error=${sanitizeUpdaterErrorMessage(error)}`,
@@ -1635,7 +1693,7 @@ function MainApp() {
     const shouldInstall = updateAction.state === 'ready'
       ? updateAction.requiresInstall
       : Boolean(pendingSilentUpdateRef.current);
-    let failureStage: 'prepare' | 'install' | 'relaunch' = 'prepare';
+    let failureStage: UpdateApplyFailureStage = 'prepare';
     try {
       writeUpdateLog(
         'info',
@@ -1667,17 +1725,15 @@ function MainApp() {
         requiresInstall: false,
       });
       failureStage = 'relaunch';
-      const { relaunch } = await import('@tauri-apps/plugin-process');
-      await relaunch();
+      await invoke('relaunch_after_update');
     } catch (error) {
-      await restoreCodexLocalAccessAfterRelaunchFailure();
       console.error('[App] Failed to apply pending update:', error);
       const compactError = sanitizeUpdaterErrorMessage(error);
-      const errorMessage = failureStage === 'prepare'
-        ? t('update_notification.stopApiServiceFailed', '无法关闭 API 服务，请先停用后重试。')
-        : failureStage === 'install'
-          ? t('update_notification.installFailed', '系统安装失败，请稍后重试或手动下载安装。')
-          : t('update_notification.restartRequiredAfterInstall', '更新已安装，请手动重启应用完成切换。');
+      const errorMessage = resolveUpdateApplyFailureMessage(
+        t,
+        failureStage,
+        updateRuntimeInfo?.macos_translocated === true,
+      );
       setUpdateRetryStatus('');
       setUpdateDownloadError(errorMessage);
       setUpdateErrorDetails(compactError);
@@ -1685,6 +1741,7 @@ function MainApp() {
         'error',
         `用户手动应用更新失败: stage=${failureStage}, error=${compactError}`,
       );
+      await restoreCodexLocalAccessAfterRelaunchFailure();
       throw error;
     }
   }, [
@@ -1692,6 +1749,7 @@ function MainApp() {
     restoreCodexLocalAccessAfterRelaunchFailure,
     silentUpdateVersion,
     updateAction,
+    updateRuntimeInfo,
     t,
     writeUpdateLog,
   ]);
@@ -1734,10 +1792,8 @@ function MainApp() {
       try {
         await prepareCodexLocalAccessBeforeRelaunch();
         relaunchStage = 'relaunch';
-        const { relaunch } = await import('@tauri-apps/plugin-process');
-        await relaunch();
+        await invoke('relaunch_after_update');
       } catch (error) {
-        await restoreCodexLocalAccessAfterRelaunchFailure();
         const compactError = sanitizeUpdaterErrorMessage(error);
         console.error('[App] Linux managed update installed but relaunch failed:', error);
         writeUpdateLog(
@@ -1751,6 +1807,7 @@ function MainApp() {
             : t('update_notification.restartRequiredAfterInstall', '更新已安装，请手动重启应用完成切换。'),
         );
         setUpdateErrorDetails(compactError);
+        await restoreCodexLocalAccessAfterRelaunchFailure();
       }
     } catch (error) {
       console.error('[App] Linux managed update failed:', error);
@@ -2215,29 +2272,9 @@ function MainApp() {
   }, []);
 
   useEffect(() => {
-    const syncWakeupStateOnStartup = async () => {
-      let officialLsVersionMode = loadWakeupOfficialLsVersionMode();
-      try {
-        // 一次性迁移：升级到该版本后先将唤醒总开关置为关闭，用户仍可手动再开启
-        if (localStorage.getItem(WAKEUP_FORCE_DISABLE_MIGRATION_KEY) !== '1') {
-          localStorage.setItem(WAKEUP_ENABLED_KEY, 'false');
-          localStorage.setItem(WAKEUP_FORCE_DISABLE_MIGRATION_KEY, '1');
-        }
-        const enabled = localStorage.getItem(WAKEUP_ENABLED_KEY) === 'true';
-        const tasksRaw = localStorage.getItem(TASKS_STORAGE_KEY);
-        const tasks = tasksRaw ? JSON.parse(tasksRaw) : [];
-        officialLsVersionMode = loadWakeupOfficialLsVersionMode();
-        await invoke('wakeup_sync_state', {
-          enabled,
-          tasks,
-          officialLsVersionMode,
-          runStartupTasks: true,
-        });
-      } catch (error) {
-        console.error('唤醒任务状态同步失败:', error);
-      }
-    };
-    void syncWakeupStateOnStartup();
+    void initializeAntigravityWakeupState().catch((error) => {
+      console.error('唤醒任务状态初始化失败:', error);
+    });
   }, []);
 
   useEffect(() => {
@@ -2278,12 +2315,12 @@ function MainApp() {
     };
   }, []);
 
-  // 将旧版本保存在 WebView localStorage 中的设置迁移到 Rust 后台调度器。
+  // 启动时把可读的旧 WebView 签到配置交给后台调度器。
   useEffect(() => {
-    clearLegacyWorkbuddyAutoCheckinLogs();
-    void migrateWorkbuddyAutoCheckinConfigAsync(getWorkbuddyAutoCheckinConfig()).catch((err) => {
-      console.warn('[WorkbuddyAutoCheckin] 迁移旧版自动签到配置失败:', err);
-    });
+    void getWorkbuddyAutoCheckinConfigAsync();
+    void stageWorkbuddyAutoCheckinLegacyLogs().catch(() => {});
+    void getMinimaxCodeAutoCheckinConfigAsync();
+    void getTraeAutoCheckinConfigAsync();
   }, []);
 
   // Check for updates on startup
@@ -2781,12 +2818,18 @@ function MainApp() {
                     } else if (platform === 'qoder') {
                       await useQoderAccountStore.getState().switchAccount(targetAccountId);
                       setPage('qoder');
+                    } else if (platform === 'qoder_cn') {
+                      await useQoderCnAccountStore.getState().switchAccount(targetAccountId);
+                      setPage('qoder-cn');
                     } else if (platform === 'trae') {
                       await useTraeAccountStore.getState().switchAccount(targetAccountId);
                       setPage('trae');
                     } else if (platform === 'workbuddy') {
                       await useWorkbuddyAccountStore.getState().switchAccount(targetAccountId);
                       setPage('workbuddy');
+                    } else if (platform === 'minimaxcode') {
+                      await useMinimaxCodeAccountStore.getState().switchAccount(targetAccountId);
+                      setPage('minimaxcode');
                     } else if (platform === 'zed') {
                       await useZedAccountStore.getState().switchAccount(targetAccountId);
                       setPage('zed');
@@ -2838,23 +2881,7 @@ function MainApp() {
     const handleWakeupResult = (payload: WakeupTaskResultPayload) => {
       if (!payload || typeof payload.taskId !== 'string') return;
 
-      // 更新任务的最后运行时间
-      const tasksRaw = localStorage.getItem(TASKS_STORAGE_KEY);
-      if (tasksRaw) {
-        try {
-          const tasks = JSON.parse(tasksRaw) as Array<{ id: string; lastRunAt?: number }>;
-          const nextTasks = tasks.map((task) =>
-            task.id === payload.taskId ? { ...task, lastRunAt: payload.lastRunAt } : task
-          );
-          localStorage.setItem(TASKS_STORAGE_KEY, JSON.stringify(nextTasks));
-        } catch (error) {
-          console.error('更新唤醒任务时间失败:', error);
-        }
-      }
-
-      // 历史记录已由后端写入文件，这里只需通知前端刷新
       window.dispatchEvent(new CustomEvent('wakeup-task-result', { detail: payload }));
-      window.dispatchEvent(new Event('wakeup-tasks-updated'));
     };
 
     listen<WakeupTaskResultPayload>('wakeup://task-result', (event) => {
@@ -3008,8 +3035,16 @@ function MainApp() {
         errorMessage: 'Failed to refresh Qoder:',
       },
       {
+        command: 'refresh_all_qoder_cn_tokens',
+        errorMessage: 'Failed to refresh Qoder CN:',
+      },
+      {
         command: 'refresh_all_zcode_accounts',
         errorMessage: 'Failed to refresh ZCode:',
+      },
+      {
+        command: 'refresh_all_t3code_accounts',
+        errorMessage: 'Failed to refresh T3 Code:',
       },
       {
         command: 'refresh_all_trae_tokens',
@@ -3055,26 +3090,19 @@ function MainApp() {
       if (!payload || typeof payload !== 'object') return;
       const detail = payload as AppPathMissingDetail;
       if (detail.app === 'codex') {
-        recoverLegacyCodexPath(detail.retry);
+        const retry = detail.retry;
+        if (!retry || retry.kind === 'instance' || retry.kind === 'default'
+          || retry.kind === 'switchAccount' || retry.kind === 'codexCommand') {
+          recoverLegacyCodexPath(retry);
+        }
         return;
       }
-      if (
-        detail.app !== 'antigravity' &&
-        detail.app !== 'claude' &&
-        detail.app !== 'vscode' &&
-        detail.app !== 'windsurf' &&
-        detail.app !== 'kiro' &&
-        detail.app !== 'cursor' &&
-        detail.app !== 'codebuddy' &&
-        detail.app !== 'codebuddy_cn' &&
-        detail.app !== 'qoder' &&
-        !isTraePlatformApp(detail.app) &&
-        detail.app !== 'workbuddy' &&
-        detail.app !== 'zed'
-      ) {
-        return;
-      }
-      setAppPathMissing(detail);
+      if (!isLaunchPathApp(detail.app) && !isCliPathApp(detail.app)) return;
+      const queue = appPathRequests.current;
+      if (!detail.resume && queue.some((current) => current.app === detail.app
+        && JSON.stringify(current.retry) === JSON.stringify(detail.retry))) return;
+      queue.push(detail);
+      if (queue.length === 1) setAppPathMissing(detail);
     };
 
     listen('app:path_missing', (event) => {
@@ -3083,6 +3111,7 @@ function MainApp() {
 
     const handleWindowEvent = (event: Event) => {
       const custom = event as CustomEvent<AppPathMissingDetail>;
+      if (isCliPathApp(custom.detail?.app) && custom.detail.resume) custom.preventDefault();
       handlePayload(custom.detail);
     };
     window.addEventListener('app-path-missing', handleWindowEvent as EventListener);
@@ -3107,38 +3136,19 @@ function MainApp() {
         active = false;
       };
     }
+    setAppPathDraft('');
     setAppPathActionError('');
     setAppPathScanError('');
     setAppLaunchCandidates([]);
     (async () => {
       try {
-        const config = await invoke<GeneralConfig>('get_general_config');
-        const currentPath =
-          appPathMissing.app === 'codex'
-            ? config.codex_app_path
-            : appPathMissing.app === 'claude'
-              ? config.claude_app_path
-            : appPathMissing.app === 'vscode'
-              ? config.vscode_app_path
-              : appPathMissing.app === 'windsurf'
-                ? config.windsurf_app_path
-              : appPathMissing.app === 'kiro'
-                ? config.kiro_app_path
-              : appPathMissing.app === 'cursor'
-                ? config.cursor_app_path
-              : appPathMissing.app === 'codebuddy'
-                ? config.codebuddy_app_path
-              : appPathMissing.app === 'codebuddy_cn'
-                ? config.codebuddy_cn_app_path
-              : appPathMissing.app === 'qoder'
-                ? config.qoder_app_path
-              : isTraePlatformApp(appPathMissing.app)
-                ? getTraeAppPath(config, appPathMissing.app)
-              : appPathMissing.app === 'workbuddy'
-                ? config.workbuddy_app_path
-              : appPathMissing.app === 'zed'
-                ? config.zed_app_path
-              : config.antigravity_app_path;
+        const app = appPathMissing.app;
+        const currentPath = isCliPathApp(app)
+          ? await readCliLaunchPath(app)
+          : await invoke<GeneralConfig>('get_general_config').then((config) =>
+            isTraePlatformApp(app) ? getTraeAppPath(config, app) : config[app === 'antigravity'
+              ? antigravityRecoveryApp === 'antigravity_legacy' ? 'antigravity_legacy_app_path' : 'antigravity_app_path'
+              : app === 'minimaxcode' ? 'minimax_code_app_path' : `${app}_app_path` as const]);
         if (active) {
           const normalizedPath = currentPath || '';
           const shouldClearClaudeDefaultTarget =
@@ -3154,7 +3164,7 @@ function MainApp() {
     return () => {
       active = false;
     };
-  }, [appPathMissing]);
+  }, [appPathMissing, antigravityRecoveryApp]);
 
   const handlePickMissingAppPath = async () => {
     if (appPathSetting) return;
@@ -3175,10 +3185,15 @@ function MainApp() {
     }
   };
 
+  const closeMissingAppPath = () => {
+    appPathMissing?.cancel?.();
+    advanceAppPathRequest();
+  };
+
   const handleSaveMissingAppPath = async () => {
     if (!appPathMissing || appPathSetting || appPathDetecting) return;
     const path = appPathDraft.trim();
-    if (!path) return;
+    if (!path && appPathMissing.retry?.kind !== 'configure') return;
     setAppPathScanError('');
     if (
       appPathMissing.app === 'claude' &&
@@ -3200,107 +3215,90 @@ function MainApp() {
       const app = appPathMissing.app;
       const retry = appPathMissing.retry;
       const antigravityInstanceStartCommand =
-        app === 'antigravity' && retry?.runtimeTarget !== 'antigravity_ide'
+        antigravityRecoveryTarget === 'antigravity'
           ? 'antigravity_legacy_start_instance'
           : 'start_instance';
-      await invoke('set_app_path', { app, path });
-      if (retry?.kind === 'switchAccount' && retry.accountId && app === 'zed') {
-        await useZedAccountStore.getState().switchAccount(retry.accountId);
-        setPage('zed');
-      } else if (retry?.kind === 'switchAccount' && retry.accountId && app === 'claude') {
-        await useClaudeAccountStore.getState().switchAccount(retry.accountId);
-        await useClaudeAccountStore.getState().fetchCurrentAccountId();
-        setPage('claude');
-      } else if (retry?.kind === 'switchAccount' && retry.accountId) {
-        await invoke('switch_account', {
-          accountId: retry.accountId,
-          runtimeTarget: retry.runtimeTarget,
-        });
-        await Promise.allSettled([
-          useAccountStore.getState().fetchAccounts(),
-          useAccountStore.getState().fetchCurrentAccount(),
-        ]);
-      } else if (retry?.kind === 'instance' && retry.instanceId) {
-        if (app === 'codex') {
-          await invoke('codex_start_instance', { instanceId: retry.instanceId });
-        } else if (app === 'claude') {
-          await invoke('claude_start_instance', { instanceId: retry.instanceId });
-        } else if (app === 'vscode') {
-          await invoke('github_copilot_start_instance', { instanceId: retry.instanceId });
-        } else if (app === 'windsurf') {
-          await invoke('windsurf_start_instance', { instanceId: retry.instanceId });
-        } else if (app === 'kiro') {
-          await invoke('kiro_start_instance', { instanceId: retry.instanceId });
-        } else if (app === 'cursor') {
-          await invoke('cursor_start_instance', { instanceId: retry.instanceId });
-        } else if (app === 'codebuddy') {
-          await invoke('codebuddy_start_instance', { instanceId: retry.instanceId });
-        } else if (app === 'codebuddy_cn') {
-          await invoke('codebuddy_cn_start_instance', { instanceId: retry.instanceId });
-        } else if (app === 'qoder') {
-          await invoke('qoder_start_instance', { instanceId: retry.instanceId });
-        } else if (isTraePlatformApp(app)) {
-          await invoke('trae_start_instance', { platformId: app, instanceId: retry.instanceId });
-        } else if (app === 'workbuddy') {
-          await invoke('workbuddy_start_instance', { instanceId: retry.instanceId });
-        } else if (app === 'zed') {
-          await invoke('zed_start_default_session');
-        } else {
-          await invoke(antigravityInstanceStartCommand, { instanceId: retry.instanceId });
+      if (isCliPathApp(app)) {
+        await saveCliLaunchPath(app, path);
+        await appPathMissing.resume?.();
+        window.dispatchEvent(new Event('config-updated'));
+        advanceAppPathRequest();
+        return;
+      }
+      await invoke('set_app_path', { app: app === 'antigravity' ? antigravityRecoveryApp : app, path, validate: true });
+      window.dispatchEvent(new Event('config-updated'));
+      if (retry?.kind === 'configure') {
+        advanceAppPathRequest();
+        return;
+      }
+      if (retry?.kind === 'switchAccount' && retry.accountId) {
+        const store = app === 'workbuddy' ? useWorkbuddyAccountStore
+          : app === 'workbuddy_ai' ? useWorkbuddyAiAccountStore
+          : app === 'minimaxcode' ? useMinimaxCodeAccountStore
+          : app === 'zcode' ? useZcodeAccountStore
+          : app === 't3code' ? useT3codeAccountStore
+          : app === 'qoder' ? useQoderAccountStore
+          : app === 'claude' ? useClaudeAccountStore
+          : app === 'zed' ? useZedAccountStore : undefined;
+        if (store) {
+          await store.getState().switchAccount(retry.accountId);
+        } else if (app === 'antigravity') {
+          await invoke('switch_account', {
+            accountId: retry.accountId,
+            runtimeTarget: retry.runtimeTarget,
+            launch: retry.launch,
+          });
+          await Promise.allSettled([
+            useAccountStore.getState().fetchAccounts(),
+            useAccountStore.getState().fetchCurrentAccount(antigravityRecoveryTarget),
+          ]);
         }
       } else {
-        if (app === 'codex') {
-          await invoke('codex_start_instance', { instanceId: '__default__' });
-        } else if (app === 'claude') {
-          await invoke('claude_start_instance', { instanceId: '__default__' });
-        } else if (app === 'vscode') {
-          await invoke('github_copilot_start_instance', { instanceId: '__default__' });
-        } else if (app === 'windsurf') {
-          await invoke('windsurf_start_instance', { instanceId: '__default__' });
-        } else if (app === 'kiro') {
-          await invoke('kiro_start_instance', { instanceId: '__default__' });
-        } else if (app === 'cursor') {
-          await invoke('cursor_start_instance', { instanceId: '__default__' });
-        } else if (app === 'codebuddy') {
-          await invoke('codebuddy_start_instance', { instanceId: '__default__' });
-        } else if (app === 'codebuddy_cn') {
-          await invoke('codebuddy_cn_start_instance', { instanceId: '__default__' });
-        } else if (app === 'qoder') {
-          await invoke('qoder_start_instance', { instanceId: '__default__' });
+        const instanceId = retry?.kind === 'instance' || retry?.kind === 'launchOnly'
+          ? retry.instanceId ?? '__default__' : '__default__';
+        const command = LAUNCH_ONLY_COMMANDS[app];
+        const instanceCommand = INSTANCE_START_COMMANDS[app];
+        if (command && (retry?.kind === 'launchOnly' || !instanceCommand)) {
+          await invoke(command);
         } else if (isTraePlatformApp(app)) {
-          await invoke('trae_start_instance', { platformId: app, instanceId: '__default__' });
-        } else if (app === 'workbuddy') {
-          await invoke('workbuddy_start_instance', { instanceId: '__default__' });
-        } else if (app === 'zed') {
-          await invoke('zed_start_default_session');
-        } else {
-          await invoke(antigravityInstanceStartCommand, { instanceId: '__default__' });
+          await invoke(retry?.kind === 'launchOnly' ? 'trae_launch_current' : 'trae_start_instance', {
+            platformId: app, instanceId,
+          });
+        } else if (instanceCommand) {
+          await invoke(instanceCommand, { instanceId });
+        } else if (app === 'antigravity') {
+          if (retry?.kind === 'launchOnly') {
+            await invoke('antigravity_launch_current', { runtimeTarget: antigravityRecoveryTarget });
+          } else {
+            await invoke(antigravityInstanceStartCommand, { instanceId });
+          }
         }
       }
-      setAppPathMissing(null);
+      advanceAppPathRequest();
       setAppPathSetting(false);
     } catch (error) {
       if (isCodexInstanceAccountConflict(error)) {
-        setAppPathMissing(null);
+        advanceAppPathRequest();
         setAppPathSetting(false);
         return;
       }
       console.error('设置应用路径失败:', error);
-      setAppPathActionError(String(error));
+      setAppPathActionError((readMissingLaunchPathApp(error) || /^CLI_PATH_NOT_FOUND:/.test(String(error).replace(/^Error: /, '')))
+        ? t('appPath.missing.invalidPath', { app: appPathMissingAppName })
+        : appPathMissing.app === 'qoder' || appPathMissing.app === 'qoder_cn'
+          ? formatQoderError(error, appPathMissing.app === 'qoder_cn' ? 'cn' : 'global')
+          : String(error));
+      setAppPathSetting(false);
+    } finally {
       setAppPathSetting(false);
     }
   };
 
   const handleResetMissingAppPath = async () => {
     if (!appPathMissing || appPathSetting || appPathDetecting) return;
-    const scanApp =
-      appPathMissing.app === 'antigravity' && appPathMissing.retry?.runtimeTarget !== 'antigravity_ide'
-        ? 'antigravity_legacy'
-        : appPathMissing.app === 'antigravity' && appPathMissing.retry?.runtimeTarget === 'antigravity_ide'
-          ? 'antigravity_ide'
-          : appPathMissing.app;
+    const scanApp = appPathMissing.app === 'antigravity' ? antigravityRecoveryApp : appPathMissing.app;
 
-    if (isWindowsPlatform()) {
+    if (isWindowsPlatform() && !isCliPathApp(scanApp)) {
       setAppPathDetecting(true);
       setAppPathActionError('');
       setAppPathScanError('');
@@ -3323,16 +3321,17 @@ function MainApp() {
           }
         }
         if (candidates.length === 0) {
+          const detected = await invoke<string | null>('detect_app_path', { app: scanApp, force: true });
+          if (detected) {
+            setAppPathDraft(detected.trim());
+            return;
+          }
           setAppPathScanError(
-            t(
-              'appPath.missing.scanEmptyGeneric',
-              '未检测到正在运行的 {{app}}，请先启动应用后重试，或手动选择路径。',
-              { app: appPathMissingAppName },
-            ),
+            t('appPath.missing.scanEmptyGeneric', { app: appPathMissingAppName }),
           );
         }
       } catch (error) {
-        console.error('扫描 Claude Desktop 启动目标失败:', error);
+        console.error('Scanning client launch targets failed:', error);
         setAppPathScanError(String(error));
       } finally {
         setAppPathDetecting(false);
@@ -3341,13 +3340,12 @@ function MainApp() {
     }
     setAppPathDetecting(true);
     try {
-      const detected = await invoke<string | null>('detect_app_path', {
-        app: scanApp,
-        force: true,
-      });
+      const detected = isCliPathApp(scanApp) ? await readCliLaunchPath(scanApp, true)
+        : await invoke<string | null>('detect_app_path', { app: scanApp, force: true });
       setAppPathActionError('');
       setAppPathScanError('');
-      setAppPathDraft((detected || '').trim());
+      if (detected) setAppPathDraft(detected.trim());
+      else setAppPathScanError(t('appPath.missing.scanEmptyGeneric', { app: appPathMissingAppName }));
     } catch (error) {
       console.error('自动探测应用路径失败:', error);
     } finally {
@@ -3372,8 +3370,8 @@ function MainApp() {
   useEffect(() => {
     let unlisten: UnlistenFn | undefined;
 
-    listen('window:close_requested', () => {
-      setShowCloseDialog(true);
+    listen<boolean>('window:close_requested', ({ payload }) => {
+      setCloseDialogTrayVisible(payload);
     }).then((fn) => { unlisten = fn; });
 
     return () => {
@@ -3383,41 +3381,22 @@ function MainApp() {
     };
   }, []);
 
-  // After tray destroy/recreate (#686), apply any deferred navigation.
-  useEffect(() => {
-    void invoke<string | null>('main_window_take_pending_navigation')
-      .then((target) => {
-        if (!target) return;
-        const page = String(target);
-        if (requestCodexRequestLogsNavigation(page)) {
-          setPage('codex-api-service');
-        } else if (isMainWindowNavigablePage(page)) {
-          setPage(page);
-        }
-      })
-      .catch(() => {
-        /* command may be unavailable on older builds */
-      });
-  }, []);
+  useEffect(() => subscribeTauriEvent<string>('accounts:refresh', ({ payload }) => {
+    if (isAntigravityDeletionRefresh(payload)) {
+      void refreshAfterAntigravityDeletion().then(() =>
+        emitAccountsChanged({ platformId: 'antigravity', reason: 'delete' }),
+      );
+    }
+  }), []);
 
-  useEffect(() => {
-    let unlisten: UnlistenFn | undefined;
-
-        listen<string>('tray:navigate', (event) => {
-          const target = String(event.payload || '');
-          if (requestCodexRequestLogsNavigation(target)) {
-            setPage('codex-api-service');
-          } else if (isMainWindowNavigablePage(target)) {
-            setPage(target);
-          }
-        }).then((fn) => { unlisten = fn; });
-
-    return () => {
-      if (unlisten) {
-        unlisten();
-      }
-    };
-  }, []);
+  useEffect(() => subscribeTauriEvent('cursor:index-recovered', () => {
+    void useCursorAccountStore.getState().fetchAccounts();
+  }), []);
+  useEffect(() => subscribeTauriEvent<AccountSyncEventPayload>(ACCOUNTS_CHANGED_EVENT, ({ payload }) => {
+    if (payload?.platformId === 'antigravity' && payload.reason === 'wakeup-quota-refresh') {
+      void useAccountStore.getState().fetchAccounts({ background: true });
+    }
+  }), []);
 
   useEffect(() => {
     let unlisten: UnlistenFn | undefined;
@@ -3500,58 +3479,12 @@ function MainApp() {
     </div>
   );
 
-  const appPathMissingRuntimeTarget = appPathMissing?.retry?.runtimeTarget;
   const appPathMissingAppName = appPathMissing
-    ? appPathMissing.app === 'codex'
-      ? 'Codex'
-      : appPathMissing.app === 'claude'
-        ? 'Claude Desktop'
-      : appPathMissing.app === 'vscode'
-        ? 'VS Code'
-        : appPathMissing.app === 'windsurf'
-          ? 'Devin'
-          : appPathMissing.app === 'kiro'
-            ? 'Kiro'
-            : appPathMissing.app === 'cursor'
-            ? 'Cursor'
-            : appPathMissing.app === 'codebuddy'
-              ? 'CodeBuddy'
-              : appPathMissing.app === 'codebuddy_cn'
-                ? 'CodeBuddy CN'
-              : appPathMissing.app === 'qoder'
-                ? 'Qoder'
-              : isTraePlatformApp(appPathMissing.app)
-                ? 'Trae'
-              : appPathMissing.app === 'workbuddy'
-                ? 'WorkBuddy'
-              : appPathMissing.app === 'antigravity' && appPathMissingRuntimeTarget === 'antigravity_ide'
-                ? 'Antigravity IDE'
-                : 'Antigravity'
+    ? appPathMissing.app === 'antigravity' && antigravityRecoveryApp === 'antigravity'
+      ? 'Antigravity IDE'
+      : isCliPathApp(appPathMissing.app) ? CLI_PATH_LABELS[appPathMissing.app] : APP_PATH_LABELS[appPathMissing.app]
     : '';
-
-  const appPathMissingPathLabel = appPathMissing
-    ? appPathMissing.app === 'codex'
-      ? t('quickSettings.codex.appPath', '启动路径')
-      : appPathMissing.app === 'claude'
-        ? t('quickSettings.claude.appPath', 'Claude Desktop 启动目标')
-      : appPathMissing.app === 'vscode'
-        ? t('quickSettings.githubCopilot.appPath', 'VS Code 路径')
-        : appPathMissing.app === 'windsurf'
-          ? t('quickSettings.windsurf.appPath', 'Devin 路径')
-          : appPathMissing.app === 'kiro'
-            ? t('quickSettings.kiro.appPath', 'Kiro 路径')
-            : appPathMissing.app === 'cursor'
-            ? t('quickSettings.cursor.appPath', 'Cursor 路径')
-            : appPathMissing.app === 'codebuddy'
-              ? t('quickSettings.codebuddy.appPath', 'CodeBuddy 路径')
-              : appPathMissing.app === 'codebuddy_cn'
-                ? t('quickSettings.codebuddyCn.appPath', 'CodeBuddy CN 路径')
-              : appPathMissing.app === 'qoder'
-                ? t('quickSettings.qoder.appPath', 'Qoder 路径')
-              : isTraePlatformApp(appPathMissing.app)
-                ? t('quickSettings.trae.appPath', 'Trae 路径')
-              : t('quickSettings.antigravity.appPath', '启动路径')
-    : t('quickSettings.antigravity.appPath', '启动路径');
+  const appPathMissingPathLabel = t('appPath.missing.pathLabel', { app: appPathMissingAppName });
   const appPathMissingBusy = appPathSetting || appPathDetecting;
   const claudeMultiInstanceNeedsExe =
     appPathMissing?.app === 'claude' && appPathMissing.retry?.kind === 'instance';
@@ -3560,9 +3493,10 @@ function MainApp() {
 
   return (
     <div
-      className={`app-container${isWindowsPlatform() ? ' app-container-windows' : ''}${sideNavLayoutMode === 'classic' ? ' app-container-side-nav-classic' : ''}${sideNavLayoutMode === 'classic' && sideNavClassicCollapsed ? ' app-container-side-nav-classic-collapsed' : ''}`}
+      className={`app-container${isWindowsPlatform() ? ' app-container-windows' : ''}${isLinux ? ' app-container-linux' : ''}${sideNavLayoutMode === 'classic' ? ' app-container-side-nav-classic' : ''}${sideNavLayoutMode === 'classic' && sideNavClassicCollapsed ? ' app-container-side-nav-classic-collapsed' : ''}`}
     >
       <AppBackground />
+      <ClientInitializationStatus />
       {/* 更新通知：活跃状态时保持挂载，关闭后继续保留当前更新状态 */}
       {shouldRenderUpdateNotification && (
         <div style={showUpdateNotification ? undefined : { display: 'none' }}>
@@ -3611,9 +3545,9 @@ function MainApp() {
       <WindowsOperationDialog />
 
       {/* 关闭确认对话框 */}
-      {showCloseDialog && (
+      {closeDialogTrayVisible !== null && (
         <Suspense fallback={null}>
-          <CloseConfirmDialog onClose={() => setShowCloseDialog(false)} />
+          <CloseConfirmDialog trayVisible={closeDialogTrayVisible} onClose={() => setCloseDialogTrayVisible(null)} />
         </Suspense>
       )}
 
@@ -3628,13 +3562,17 @@ function MainApp() {
       )}
 
       {appPathMissing && (
-        <div className="qs-overlay" style={{ zIndex: 10100 }}>
-          <div className="qs-modal app-path-missing-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="qs-header">
-              <span className="qs-title">{t('appPath.missing.title', '未找到应用程序路径')}</span>
+        <div className="modal-overlay" style={{ zIndex: 10100 }}>
+          <div className="modal app-path-missing-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>
+                {appPathMissing.retry?.kind === 'configure'
+                  ? appPathMissingPathLabel
+                  : t('appPath.missing.title')}
+              </h2>
               <button
-                className="qs-close"
-                onClick={() => setAppPathMissing(null)}
+                className="modal-close"
+                onClick={closeMissingAppPath}
                 aria-label={t('common.close', '关闭')}
                 disabled={appPathMissingBusy}
               >
@@ -3642,13 +3580,18 @@ function MainApp() {
               </button>
             </div>
 
-            <div className="qs-body">
+            <div className="modal-body qs-body">
               <div className="qs-section">
                 <p className="app-path-missing-desc">
-                  {t('appPath.missing.desc', '未找到 {{app}} 应用程序路径，请立即设置后继续启动。', {
-                    app: appPathMissingAppName,
-                  })}
+                  {appPathMissing.invalidWorkbuddyPath
+                    ? t('workbuddy.errors.nodeAppPath', { path: appPathMissing.invalidWorkbuddyPath })
+                    : appPathMissing.retry?.kind === 'configure' ? t('appPath.missing.configureHint')
+                    : isCliPathApp(appPathMissing.app) ? t('appPath.missing.cliHint', { app: appPathMissingAppName })
+                    : t('appPath.missing.desc', { app: appPathMissingAppName })}
                 </p>
+                {appPathMissing.retry?.kind === 'launchOnly' && (
+                  <p className="app-path-missing-hint">{t('appPath.missing.accountAlreadySwitched')}</p>
+                )}
                 {claudeMultiInstanceNeedsExe ? (
                   <p className="app-path-missing-hint">
                     {t(
@@ -3668,6 +3611,8 @@ function MainApp() {
                   <input
                     type="text"
                     className="qs-path-input"
+                    aria-label={appPathMissingPathLabel}
+                    autoFocus
                     value={appPathDraft}
                     placeholder={
                       appPathMissing.app === 'claude'
@@ -3717,6 +3662,8 @@ function MainApp() {
                                       ? t('settings.general.codebuddyPathReset', '重置默认')
                                     : appPathMissing.app === 'qoder'
                                       ? t('settings.general.qoderPathReset', '重置默认')
+                                    : appPathMissing.app === 'qoder_cn'
+                                      ? t('settings.general.qoderCnPathReset', '重置默认')
                                     : isTraePlatformApp(appPathMissing.app)
                                       ? t('settings.general.traePathReset', '重置默认')
                                     : t('settings.general.codexPathReset', '重置默认')
@@ -3775,7 +3722,7 @@ function MainApp() {
                 ) : null}
                 {appPathScanError || appPathActionError ? (
                   <p className="app-path-missing-error">
-                    {appPathScanError || t('messages.switchFailed', { error: appPathActionError })}
+                    {appPathScanError || appPathActionError}
                   </p>
                 ) : null}
               </div>
@@ -3784,7 +3731,7 @@ function MainApp() {
             <div className="modal-footer">
               <button
                 className="btn btn-secondary"
-                onClick={() => setAppPathMissing(null)}
+                onClick={closeMissingAppPath}
                 disabled={appPathMissingBusy}
               >
                 {t('common.cancel', '取消')}
@@ -3792,21 +3739,18 @@ function MainApp() {
               <button
                 className="btn btn-primary"
                 onClick={handleSaveMissingAppPath}
-                disabled={appPathMissingBusy || !appPathDraft.trim()}
+                disabled={appPathMissingBusy || (!appPathDraft.trim() && appPathMissing.retry?.kind !== 'configure')}
               >
-                {t('common.save', '保存')}
+                {t(appPathMissing.retry?.kind === 'configure' ? 'common.save' : 'appPath.missing.saveAndRetry')}
               </button>
             </div>
           </div>
         </div>
       )}
       
-      {/* 顶部固定拖拽区域 */}
-      <div
-        className="drag-region"
-        data-tauri-drag-region
-        onMouseDown={handleDragStart}
-      />
+      {isLinux ? <LinuxWindowTitlebar /> : (
+        <div className="drag-region" data-tauri-drag-region onMouseDown={handleDragStart} />
+      )}
 
       {/* 左侧悬浮导航 */}
       <SideNav
@@ -3854,9 +3798,7 @@ function MainApp() {
 
       <div className="main-wrapper">
         {topRightAdVisible && visibleTopCenterPromoAds.length > 0 ? (
-          <div className="app-global-promo-layer" aria-hidden={false}>
-            <TopCenterPromoBanner ads={visibleTopCenterPromoAds} reserveWhenEmpty={false} />
-          </div>
+          <TopCenterPromoBanner ads={visibleTopCenterPromoAds} />
         ) : null}
         {/* overview 现在是合并后的账号总览页面 */}
         <Suspense fallback={suspenseFallback}>
@@ -3872,6 +3814,9 @@ function MainApp() {
           </VisibleBootPage>
           <VisibleBootPage when={page === 'overview'}>
             <AccountsPage onNavigate={setPage} />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'antigravity-usage'}>
+            <AntigravityTokenUsagePage onNavigate={setPage} />
           </VisibleBootPage>
           {/* Codex suite: keep both pages mounted after first visit to avoid empty flash when switching. */}
           {shouldMountCodexSuite && (
@@ -3928,8 +3873,14 @@ function MainApp() {
           <VisibleBootPage when={page === 'qoder'}>
             <QoderAccountsPage />
           </VisibleBootPage>
+          <VisibleBootPage when={page === 'qoder-cn'}>
+            <QoderCnAccountsPage />
+          </VisibleBootPage>
           <VisibleBootPage when={page === 'zcode'}>
             <ZcodeAccountsPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 't3code'}>
+            <T3codeAccountsPage onNavigate={setPage} />
           </VisibleBootPage>
           <VisibleBootPage when={page === 'trae'}>
             <TraeAccountsPage platformId="trae" />
@@ -3943,8 +3894,14 @@ function MainApp() {
           <VisibleBootPage when={page === 'trae-solo-cn'}>
             <TraeAccountsPage platformId="trae_solo_cn" />
           </VisibleBootPage>
+          <VisibleBootPage when={page === 'workbuddy_ai'}>
+            <WorkbuddyAiAccountsPage />
+          </VisibleBootPage>
           <VisibleBootPage when={page === 'workbuddy'}>
             <WorkbuddyAccountsPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'minimaxcode'}>
+            <MinimaxCodeAccountsPage />
           </VisibleBootPage>
           <VisibleBootPage when={page === 'zed'}>
             <ZedAccountsPage />
@@ -3987,3 +3944,4 @@ function App() {
 }
 
 export default App;
+import { ClientInitializationStatus } from './components/ClientInitializationStatus';
