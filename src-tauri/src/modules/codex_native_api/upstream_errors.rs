@@ -4,6 +4,57 @@ use serde_json::{json, Value};
 
 pub(crate) const REQUEST_SCOPED: &str = "upstream_request_scoped";
 
+pub(super) fn payload_too_large(value: &Value) -> bool {
+    let error = super::diagnostics::error_object(value);
+    [value, error].into_iter().any(|fields| {
+        ["status", "status_code"]
+            .into_iter()
+            .any(|key| fields[key].as_u64() == Some(413) || fields[key].as_str() == Some("413"))
+    }) || ["code", "type"].into_iter().any(|key| {
+        error[key].as_str().is_some_and(|code| {
+            matches!(
+                code.trim().to_ascii_lowercase().replace('-', "_").as_str(),
+                "request_too_large"
+                    | "request_body_too_large"
+                    | "request_body_limit_exceeded"
+                    | "payload_too_large"
+                    | "content_too_large"
+                    | "request_entity_too_large"
+                    | "entity_too_large"
+            )
+        })
+    }) || [
+        error.as_str(),
+        error["message"].as_str(),
+        value["title"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|message| {
+        let message = message.trim().to_ascii_lowercase();
+        let message = message
+            .strip_prefix("the ")
+            .or_else(|| message.strip_prefix("your "))
+            .unwrap_or(&message);
+        [
+            "payload too large",
+            "payload size limit exceeded",
+            "content too large",
+            "request too large",
+            "request body too large",
+            "request body is too large",
+            "request entity too large",
+            "request body exceeds the maximum size",
+        ]
+        .into_iter()
+        .any(|phrase| {
+            message
+                .strip_prefix(phrase)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', '.', ':', '(', ',']))
+        })
+    })
+}
+
 pub(super) fn error_value(value: &Value) -> bool {
     value.as_object().is_some_and(|fields| !fields.is_empty())
         || value.as_str().is_some_and(|message| !message.trim().is_empty())
@@ -421,20 +472,9 @@ pub(crate) fn model_unavailable_message(status: u16, message: &str, model: &str)
     model_unavailable(status, &value, model)
 }
 
-pub(super) fn chat_failure(value: &Value, fallback: u16) -> Option<ServiceError> {
-    let kind = value
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if !["error", "response.error", "response.failed"]
-        .iter()
-        .any(|v| kind.eq_ignore_ascii_case(v))
-        && !has_error_payload(value, None)
-    {
-        return None;
-    }
-    let policy = policy_refusal(value);
-    let mut status = [
+/// Read only the upstream error envelope, before applying code-based fallbacks.
+pub(super) fn explicit_error_status(value: &Value) -> Option<u16> {
+    [
         "/status",
         "/status_code",
         "/body/status",
@@ -454,6 +494,22 @@ pub(super) fn chat_failure(value: &Value, fallback: u16) -> Option<ServiceError>
             .and_then(|s| u16::try_from(s).ok())
             .filter(|s| (400..=599).contains(s))
     })
+}
+
+pub(super) fn chat_failure(value: &Value, fallback: u16) -> Option<ServiceError> {
+    let kind = value
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !["error", "response.error", "response.failed"]
+        .iter()
+        .any(|v| kind.eq_ignore_ascii_case(v))
+        && !has_error_payload(value, None)
+    {
+        return None;
+    }
+    let policy = policy_refusal(value);
+    let mut status = explicit_error_status(value)
     .filter(|status| !policy || (400..429).contains(status))
     .unwrap_or_else(|| {
         if policy {

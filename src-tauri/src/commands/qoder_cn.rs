@@ -43,8 +43,10 @@ pub async fn qoder_open_client(
 }
 
 #[tauri::command]
-pub fn list_qoder_cn_accounts() -> Result<Vec<QoderAccount>, String> {
-    store()?.list_accounts()
+pub async fn list_qoder_cn_accounts() -> Result<Vec<QoderAccount>, String> {
+    tokio::task::spawn_blocking(|| store()?.list_accounts())
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -116,7 +118,7 @@ pub async fn claim_qoder_cn_checkin(
 #[serde(rename_all = "camelCase")]
 pub struct QoderCnSwitchOutcome {
     account_id: String,
-    relaunched: bool,
+    pub(crate) relaunched: bool,
 }
 
 #[tauri::command]

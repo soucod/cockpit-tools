@@ -1,10 +1,10 @@
-import { openUrl } from '@tauri-apps/plugin-opener';
+import { guideAdded } from '../../components/account-guide/model';
+import { ExternalAuthorizationAction } from '../authorization/ExternalAuthorizationAction';
 import {
   Check,
   ChevronLeft,
   CircleAlert,
   Copy,
-  Globe,
   KeyRound,
   Monitor,
   RefreshCw,
@@ -141,8 +141,9 @@ export function GeminiAddAccountModal({ target, mask, onClose }: Props) {
     setWaiting(true);
     try {
       while (attempt.current === revision) {
+        let account: GeminiDesktopAccount;
         try {
-          await service.completeGeminiDesktopOAuth(session.login_id);
+          account = await service.completeGeminiDesktopOAuth(session.login_id);
         } catch (cause) {
           const code = extractErrorCode(cause);
           if (
@@ -161,6 +162,7 @@ export function GeminiAddAccountModal({ target, mask, onClose }: Props) {
         setCallback('');
         setCallbackError(null);
         setError(null);
+        if (!target) guideAdded('gemini_desktop', account);
         setSuccess(t('accounts.oauth.success'));
         scheduleAutoClose();
         return;
@@ -207,8 +209,9 @@ export function GeminiAddAccountModal({ target, mask, onClose }: Props) {
     setWaiting(true);
     try {
       while (attempt.current === revision) {
+        let account: GeminiDesktopAccount;
         try {
-          await service.completeGeminiDesktopWindowsLogin(session.login_id);
+          account = await service.completeGeminiDesktopWindowsLogin(session.login_id);
         } catch (cause) {
           const code = extractErrorCode(cause);
           if (
@@ -225,6 +228,7 @@ export function GeminiAddAccountModal({ target, mask, onClose }: Props) {
         if (attempt.current !== revision || !mounted.current) return;
         setWinSession(null);
         setError(null);
+        if (!target) guideAdded('gemini_desktop', account);
         setSuccess(t('accounts.oauth.success'));
         scheduleAutoClose();
         return;
@@ -308,16 +312,6 @@ export function GeminiAddAccountModal({ target, mask, onClose }: Props) {
     }
   };
 
-  const handleOpenBrowser = async () => {
-    if (!oauth?.auth_url) return;
-    setError(null);
-    try {
-      await openUrl(oauth.auth_url);
-    } catch {
-      reportError(t('geminiDesktop.oauthOpenFailed'));
-    }
-  };
-
   const handleSubmitCallback = async (event?: FormEvent) => {
     event?.preventDefault();
     const session = oauth;
@@ -387,7 +381,7 @@ export function GeminiAddAccountModal({ target, mask, onClose }: Props) {
               </div>
             ) : isWindowsClientAuth ? (
               <>
-                <p className="section-desc">{t('geminiDesktop.windowsLoginDesc')}</p>
+                <p data-guide-methods className="section-desc">{t('geminiDesktop.windowsLoginDesc')}</p>
 
                 {success ? (
                   <div className="add-status success" role="status">
@@ -430,7 +424,7 @@ export function GeminiAddAccountModal({ target, mask, onClose }: Props) {
               </>
             ) : (
               <>
-                <p className="section-desc">{t('accounts.oauth.hint')}</p>
+                <p data-guide-methods className="section-desc">{t('accounts.oauth.hint')}</p>
 
                 {success ? (
                   <div className="add-status success" role="status">
@@ -468,14 +462,7 @@ export function GeminiAddAccountModal({ target, mask, onClose }: Props) {
                       </button>
                     </div>
 
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-full"
-                      onClick={() => void handleOpenBrowser()}
-                    >
-                      <Globe size={16} />
-                      {t('common.shared.oauth.openBrowser')}
-                    </button>
+                    <ExternalAuthorizationAction platform="gemini_desktop" url={oauth.auth_url} />
 
                     {waiting && (
                       <div className="add-status loading" role="status">

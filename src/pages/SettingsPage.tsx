@@ -1,3 +1,5 @@
+import { normalizeAntigravityRefreshMinutes } from '../utils/antigravityRefreshInterval';
+import type { AntigravityAutoSwitchFamilyConfig } from '../components/AntigravityAutoSwitchFamilySettings';
 import { readAntigravityDesktopSettings, type AntigravityDesktopSettings } from '../components/antigravity/AntigravityDesktopSettings';
 import {
   hasActiveWakeupQuotaReset,
@@ -22,6 +24,8 @@ import {
   type CodexAccountGroup,
 } from '../services/codexAccountGroupService';
 import { usePlatformRuntimeSupport } from '../hooks/usePlatformRuntimeSupport';
+import { useAntigravityQuotaCapsuleSyncStatus } from '../hooks/useAntigravityQuotaCapsuleSyncStatus';
+import { useAntigravityRuntimeTarget } from '../hooks/useAntigravityRuntimeTarget';
 import { usePlatformLayoutStore } from '../stores/usePlatformLayoutStore';
 import { useSideNavLayoutStore } from '../stores/useSideNavLayoutStore';
 import {
@@ -33,6 +37,7 @@ import {
   SettingsRefreshPresetDropdown,
   SettingsThresholdPresetDropdown,
 } from './settings/SettingsPresetDropdowns';
+import { defaultGeneralSaveCoordinator } from './settings/generalSaveCoordinator';
 import {
   buildAccountTierCounts,
   buildAccountTierFilterOptions,
@@ -62,11 +67,13 @@ import {
   type CurrentAccountRefreshPlatform,
   CURRENT_ACCOUNT_REFRESH_PREFERENCES_CHANGED_EVENT,
   loadCurrentAccountRefreshMinutesMap,
+  resolveCurrentAccountRefreshDescription,
   saveCurrentAccountRefreshMinutesMap,
   loadAccountRefreshOverrides,
   setAccountRefreshMinutes,
   removeAccountRefreshOverride,
   type AccountRefreshOverrides,
+  refreshLimit,
 } from '../utils/currentAccountRefresh';
 import { useGitHubCopilotAccountStore } from '../stores/useGitHubCopilotAccountStore';
 import { useWindsurfAccountStore } from '../stores/useWindsurfAccountStore';
@@ -203,6 +210,7 @@ interface GeneralConfig extends AntigravityDesktopSettings {
   qoder_app_path: string;
   zcode_app_path: string;
   t3code_app_path: string;
+  orca_app_path?: string;
   t3code_app_ui_injection_enabled?: boolean;
   trae_app_path: string;
   trae_solo_app_path: string;
@@ -270,7 +278,12 @@ interface GeneralConfig extends AntigravityDesktopSettings {
   codex_hide_relay_quota?: boolean;
   top_right_ad_visible?: boolean;
   antigravity_dual_switch_no_restart_enabled: boolean;
+  auto_switch_claude_enabled?: boolean;
+  auto_switch_claude_threshold?: number | null;
+  auto_switch_antigravity_enabled?: boolean;
+  auto_switch_antigravity_threshold?: number | null;
   auto_switch_enabled: boolean;
+  auto_switch_weekly_reset_first?: boolean;
   auto_switch_threshold: number;
   auto_switch_window_thresholds_enabled?: boolean;
   auto_switch_five_hour_threshold?: number;
@@ -280,6 +293,7 @@ interface GeneralConfig extends AntigravityDesktopSettings {
   auto_switch_account_scope_mode?: string;
   auto_switch_selected_account_ids?: string[];
   codex_auto_switch_enabled?: boolean;
+  codex_auto_switch_while_running?: boolean;
   codex_auto_switch_primary_threshold?: number;
   codex_auto_switch_secondary_threshold?: number;
   codex_auto_switch_account_scope_mode?: string;
@@ -321,6 +335,7 @@ type AppPathTarget =
   | 'qoder_cn'
   | 'zcode'
   | 't3code'
+  | 'orca'
   | 'trae'
   | 'trae_solo'
   | 'trae_cn'
@@ -369,6 +384,7 @@ const FALLBACK_PLATFORM_SETTINGS_ORDER: Record<PlatformId, number> = {
   qoder_cn: 12.5,
   zcode: 13,
   t3code: 23,
+  orca: 23.5,
   trae: 14,
   trae_solo: 15,
   trae_cn: 16,
@@ -573,7 +589,7 @@ export function useSettingsPageController() {
   const [webdavAllowedDomains, setWebdavAllowedDomains] = useState('');
   const [reducedMotionEnabled, setReducedMotionEnabled] = useState(false);
   const [uiScale, setUiScale] = useState('1');
-  const [autoRefresh, setAutoRefresh] = useState('5');
+  const [storedAutoRefresh, setAutoRefresh] = useState('5');
   const [codexAutoRefresh, setCodexAutoRefresh] = useState('10');
   const [codexAutoRefreshPlanTypes, setCodexAutoRefreshPlanTypes] = useState<string[]>([...ALL_CODEX_AUTO_REFRESH_PLAN_KEYS]);
   const [claudeAutoRefresh, setClaudeAutoRefresh] = useState('10');
@@ -589,6 +605,7 @@ export function useSettingsPageController() {
   const [grokOpencodeAuthOverwriteOnSwitch, setGrokOpencodeAuthOverwriteOnSwitch] = useState(false);
   const [grokOpencodeSyncOnSwitch, setGrokOpencodeSyncOnSwitch] = useState(false);
   const [grokCliPath, setGrokCliPath] = useState('');
+  const grokPathRevision = useRef(0);
   const [grokCliStatus, setGrokCliStatus] = useState<GrokCliStatus | null>(null);
   const [grokCliStatusError, setGrokCliStatusError] = useState<string | null>(null);
   const [grokCliSaving, setGrokCliSaving] = useState(false);
@@ -644,6 +661,7 @@ export function useSettingsPageController() {
   const [codebuddyCnShareSessionsOnSwitch, setCodebuddyCnShareSessionsOnSwitch] = useState(false);
   const [zcodeAppPath, setZcodeAppPath] = useState('');
   const [t3codeAppPath, setT3codeAppPath] = useState('');
+  const [orcaAppPath, setOrcaAppPath] = useState('');
   const [t3codeAppUiInjectionEnabled, setT3codeAppUiInjectionEnabled] = useState(true);
   const [traeAppPath, setTraeAppPath] = useState('');
   const [traeSoloAppPath, setTraeSoloAppPath] = useState('');
@@ -745,13 +763,20 @@ export function useSettingsPageController() {
   const [codexAutoRestoreTakeoverOnLaunch, setCodexAutoRestoreTakeoverOnLaunch] = useState(true);
   const [antigravityLaunchOnSwitch, setAntigravityLaunchOnSwitch] = useState(true);
   const [antigravityDesktopSettings, setAntigravityDesktopSettings] = useState(readAntigravityDesktopSettings);
+  const antigravityRuntimeTarget = useAntigravityRuntimeTarget();
+  const antigravityQuotaCapsuleSyncActive = useAntigravityQuotaCapsuleSyncStatus(
+    antigravityDesktopSettings.antigravity_desktop_quota_capsule_enabled,
+    antigravityRuntimeTarget,
+  );
   const [codexRestartSpecifiedAppOnSwitch, setCodexRestartSpecifiedAppOnSwitch] = useState(false);
   const [codexLocalAccessEntryVisible, setCodexLocalAccessEntryVisible] = useState(true);
   const [codexHideRelayQuota, setCodexHideRelayQuota] = useState(false);
   const [topRightAdVisible, setTopRightAdVisible] = useState(true);
   const [antigravityDualSwitchNoRestartEnabled, setAntigravityDualSwitchNoRestartEnabled] = useState(false);
   const [autoSwitchEnabled, setAutoSwitchEnabled] = useState(false);
+  const [autoSwitchWeeklyResetFirst, setAutoSwitchWeeklyResetFirst] = useState(false);
   const [autoSwitchThreshold, setAutoSwitchThreshold] = useState('20');
+  const [agFamilySettings, setAgFamilySettings] = useState<AntigravityAutoSwitchFamilyConfig>({});
   const [agWindowThresholdsEnabled, setAgWindowThresholdsEnabled] = useState(false);
   const [agFiveHourThreshold, setAgFiveHourThreshold] = useState('5');
   const [agWeeklyThreshold, setAgWeeklyThreshold] = useState('5');
@@ -761,6 +786,7 @@ export function useSettingsPageController() {
     useState<AutoSwitchAccountScopeMode>(AUTO_SWITCH_SCOPE_ALL_ACCOUNTS);
   const [autoSwitchSelectedAccountIds, setAutoSwitchSelectedAccountIds] = useState<string[]>([]);
   const [codexAutoSwitchEnabled, setCodexAutoSwitchEnabled] = useState(false);
+  const [codexAutoSwitchWhileRunning, setCodexAutoSwitchWhileRunning] = useState(false);
   const [codexAutoSwitchAccountScopeMode, setCodexAutoSwitchAccountScopeMode] =
     useState<AutoSwitchAccountScopeMode>(AUTO_SWITCH_SCOPE_ALL_ACCOUNTS);
   const [codexAutoSwitchSelectedAccountIds, setCodexAutoSwitchSelectedAccountIds] = useState<
@@ -809,8 +835,11 @@ export function useSettingsPageController() {
   const [generalLoadFailed, setGeneralLoadFailed] = useState(false);
   const [generalConfigHydrationRevision, setGeneralConfigHydrationRevision] = useState(0);
   const generalSaveTimerRef = useRef<number | null>(null);
-  const generalSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingGeneralSaveFlushRef = useRef<(() => void) | null>(null);
   const generalSaveInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  const generalSaveNotificationPendingRef = useRef(false);
+  const generalSaveBlockedByInputRef = useRef(false);
   const pendingExternalConfigReloadRef = useRef(false);
   const skipNextGeneralSaveRef = useRef(false);
   const generalStateRevisionRef = useRef(0);
@@ -818,6 +847,33 @@ export function useSettingsPageController() {
   const generalConfigLoadInFlightRef = useRef(false);
   const hasHydratedGeneralConfigRef = useRef(false);
   const persistedGeneralPayloadRef = useRef<Record<string, unknown> | null>(null);
+
+  const hasPendingGeneralEdit = () =>
+    generalSaveTimerRef.current !== null ||
+    generalSaveInFlightRef.current ||
+    generalSaveBlockedByInputRef.current;
+
+  const reloadGeneralConfigWhenIdle = () => {
+    if (
+      pendingExternalConfigReloadRef.current &&
+      !hasPendingGeneralEdit() &&
+      !generalConfigLoadInFlightRef.current
+    ) {
+      pendingExternalConfigReloadRef.current = false;
+      void loadGeneralConfig();
+    }
+  };
+
+  const finishGeneralSave = () => {
+    if (hasPendingGeneralEdit()) {
+      return;
+    }
+    if (generalSaveNotificationPendingRef.current) {
+      generalSaveNotificationPendingRef.current = false;
+      dispatchSettingsConfigUpdated(configUpdateSource);
+    }
+    reloadGeneralConfigWhenIdle();
+  };
   
   const [appVersion, setAppVersion] = useState('');
   const [updateChecking, setUpdateChecking] = useState(false);
@@ -883,32 +939,16 @@ export function useSettingsPageController() {
 
   useEffect(() => {
     let mounted = true;
-    const loadAutoSwitchScopeData = async () => {
-      try {
-        const [nextAntigravityAccounts, nextAntigravityGroups, nextCodexAccounts, nextCodexGroups] =
-          await Promise.all([
-            accountService.listAccounts(),
-            getAccountGroups(),
-            codexService.listCodexAccounts(),
-            getCodexAccountGroups(),
-          ]);
-        if (!mounted) return;
-        setAntigravityAccounts(nextAntigravityAccounts || []);
-        setAntigravityAccountGroups(nextAntigravityGroups || []);
-        setCodexAccounts(nextCodexAccounts || []);
-        setCodexGroups(nextCodexGroups || []);
-      } catch (error) {
-        console.error('加载自动切号账号范围数据失败:', error);
-        if (!mounted) return;
-        setAntigravityAccounts([]);
-        setAntigravityAccountGroups([]);
-        setCodexAccounts([]);
-        setCodexGroups([]);
-      }
-    };
-
     if (activeTab === 'general') {
-      void loadAutoSwitchScopeData();
+      const load = <T,>(read: () => Promise<T>, apply: (items: T) => void) => {
+        void read().then((items) => {
+          if (mounted) apply(items);
+        }).catch((error) => console.error('加载自动切号账号范围数据失败:', error));
+      };
+      load(() => accountService.listAccounts(), setAntigravityAccounts);
+      load(getAccountGroups, setAntigravityAccountGroups);
+      load(() => codexService.listCodexAccounts(), setCodexAccounts);
+      load(getCodexAccountGroups, setCodexGroups);
     }
 
     return () => {
@@ -1014,9 +1054,19 @@ export function useSettingsPageController() {
   }, []);
 
   useEffect(() => {
+    // StrictMode runs cleanup and setup again with the same ref.
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (unlockFireworksTimerRef.current !== null) {
         window.clearTimeout(unlockFireworksTimerRef.current);
+      }
+      if (generalSaveTimerRef.current !== null) {
+        window.clearTimeout(generalSaveTimerRef.current);
+        generalSaveTimerRef.current = null;
+        const flush = pendingGeneralSaveFlushRef.current;
+        pendingGeneralSaveFlushRef.current = null;
+        flush?.();
       }
     };
   }, []);
@@ -1041,6 +1091,9 @@ export function useSettingsPageController() {
   
   // 检测配额重置任务状态
   const [hasActiveResetTasks, setHasActiveResetTasks] = useState(false);
+  const autoRefresh = hasActiveResetTasks
+    ? String(normalizeAntigravityRefreshMinutes(Number(storedAutoRefresh), true))
+    : storedAutoRefresh;
   
   // 加载配置
   useEffect(() => {
@@ -1057,6 +1110,12 @@ export function useSettingsPageController() {
     changeLanguage(language);
     applyTheme(theme);
   }, [generalLoaded, language, theme]);
+
+  useEffect(() => {
+    if (generalLoaded) {
+      document.documentElement.setAttribute('data-theme-color', themeColor);
+    }
+  }, [generalLoaded, themeColor]);
 
   useEffect(() => {
     if (!generalLoaded) {
@@ -1081,8 +1140,9 @@ export function useSettingsPageController() {
       window.clearTimeout(generalSaveTimerRef.current);
       generalSaveTimerRef.current = null;
     }
+    pendingGeneralSaveFlushRef.current = null;
 
-    if (
+    generalSaveBlockedByInputRef.current =
       !autoRefresh.trim() ||
       !codexAutoRefresh.trim() ||
       !claudeAutoRefresh.trim() ||
@@ -1103,8 +1163,9 @@ export function useSettingsPageController() {
       !traeSoloCnAutoRefresh.trim() ||
       !zedAutoRefresh.trim() ||
       !cursorAutoRefresh.trim() ||
-      !grokAutoRefresh.trim()
-    ) {
+      !grokAutoRefresh.trim();
+    if (generalSaveBlockedByInputRef.current) {
+      generalStateRevisionRef.current += 1;
       return;
     }
 
@@ -1217,7 +1278,8 @@ export function useSettingsPageController() {
       codex_oauth_app_version: codexOAuthAppVersion.trim(),
       claude_app_path: claudeAppPath,
       claude_app_scan_roots: claudeAppScanRoots,
-      claude_share_code_sessions_on_switch: isMacOS ? claudeShareCodeSessionsOnSwitch : undefined,
+      claude_share_code_sessions_on_switch:
+        isMacOS || isWindows ? claudeShareCodeSessionsOnSwitch : undefined,
       codex_specified_app_path: codexSpecifiedAppPath,
       vscode_app_path: vscodeAppPath,
       windsurf_app_path: windsurfAppPath,
@@ -1229,6 +1291,7 @@ export function useSettingsPageController() {
       codebuddy_cn_share_sessions_on_switch: codebuddyCnShareSessionsOnSwitch,
       zcode_app_path: zcodeAppPath,
       t3code_app_path: t3codeAppPath,
+      orca_app_path: orcaAppPath,
       trae_app_path: traeAppPath,
       trae_solo_app_path: traeSoloAppPath,
       trae_cn_app_path: traeCnAppPath,
@@ -1262,7 +1325,9 @@ export function useSettingsPageController() {
       codex_hide_relay_quota: codexHideRelayQuota,
       top_right_ad_visible: topRightAdVisible,
       antigravity_dual_switch_no_restart_enabled: antigravityDualSwitchNoRestartEnabled,
+      ...agFamilySettings,
       auto_switch_enabled: autoSwitchEnabled,
+      auto_switch_weekly_reset_first: autoSwitchWeeklyResetFirst,
       auto_switch_threshold: Number.isNaN(parsedAutoSwitchThreshold)
         ? 20
         : parsedAutoSwitchThreshold,
@@ -1276,6 +1341,7 @@ export function useSettingsPageController() {
       auto_switch_account_scope_mode: autoSwitchAccountScopeMode,
       auto_switch_selected_account_ids: autoSwitchSelectedAccountIds,
       codex_auto_switch_account_scope_mode: codexAutoSwitchAccountScopeMode,
+      codex_auto_switch_while_running: codexAutoSwitchWhileRunning,
       codex_auto_switch_selected_account_ids: codexAutoSwitchSelectedAccountIds,
       quota_alert_enabled: quotaAlertEnabled,
       quota_alert_threshold: Number.isNaN(parsedQuotaAlertThreshold)
@@ -1362,59 +1428,94 @@ export function useSettingsPageController() {
     if (skipNextGeneralSaveRef.current) {
       skipNextGeneralSaveRef.current = false;
       persistedGeneralPayloadRef.current = payload;
+      defaultGeneralSaveCoordinator.setPersistedPayload(payload);
       return;
     }
 
-    const persistedPayload = persistedGeneralPayloadRef.current;
+    const persistedPayload =
+      persistedGeneralPayloadRef.current ??
+      defaultGeneralSaveCoordinator.getPersistedPayload();
     if (!persistedPayload) {
       persistedGeneralPayloadRef.current = payload;
+      defaultGeneralSaveCoordinator.setPersistedPayload(payload);
       return;
     }
-    const updates = Object.fromEntries(
-      Object.entries(payload).filter(
-        ([key, value]) =>
-          !areGeneralConfigPayloadValuesEqual(value, persistedPayload[key]),
-      ),
-    );
-    if (Object.keys(updates).length === 0) {
+    const payloadEntries = Object.entries(payload);
+    if (
+      !generalSaveInFlightRef.current &&
+      payloadEntries.every(([key, value]) =>
+        areGeneralConfigPayloadValuesEqual(value, persistedPayload[key]),
+      )
+    ) {
+      finishGeneralSave();
       return;
     }
-    generalStateRevisionRef.current += 1;
+    const saveRevision = ++generalStateRevisionRef.current;
 
-    generalSaveTimerRef.current = window.setTimeout(async () => {
-      generalSaveTimerRef.current = null;
+    const enqueueGeneralSave = () => {
       generalSaveInFlightRef.current = true;
-      const operation = generalSaveQueueRef.current.then(async () => {
+      const operation = defaultGeneralSaveCoordinator.enqueue(async () => {
+        // The preceding write can change which fields differ from disk.
+        const saved =
+          defaultGeneralSaveCoordinator.getPersistedPayload() ??
+          persistedGeneralPayloadRef.current ??
+          persistedPayload;
+        const updates = Object.fromEntries(
+          payloadEntries.filter(
+            ([key, value]) => !areGeneralConfigPayloadValuesEqual(value, saved[key]),
+          ),
+        );
         try {
+          if (Object.keys(updates).length === 0) {
+            return;
+          }
           await invoke('patch_general_config', { updates });
-          persistedGeneralPayloadRef.current = {
-            ...(persistedGeneralPayloadRef.current ?? {}),
-            ...updates,
-          };
-          dispatchSettingsConfigUpdated(configUpdateSource);
+          const nextSaved = { ...saved, ...updates };
+          persistedGeneralPayloadRef.current = nextSaved;
+          defaultGeneralSaveCoordinator.setPersistedPayload(nextSaved);
+          // Let consumers reload once the newest local edit has been applied.
+          generalSaveNotificationPendingRef.current = true;
         } catch (err) {
+          // Native side effects can fail after these settings were saved.
+          const confirmed = { ...saved };
+          for (const key of Object.keys(updates)) {
+            delete confirmed[key];
+          }
+          persistedGeneralPayloadRef.current = confirmed;
+          defaultGeneralSaveCoordinator.setPersistedPayload(confirmed);
           console.error('保存通用配置失败:', err);
           const message = String(err) === 'common.configSaveTimeout' ? t('common.configSaveTimeout') : String(err);
           alert(`${t('settings.network.saveFailed').replace('{error}', message)}`);
-          if (generalSaveQueueRef.current === operation) {
+          if (
+            mountedRef.current &&
+            defaultGeneralSaveCoordinator.isLatest(operation) &&
+            generalStateRevisionRef.current === saveRevision
+          ) {
             await loadGeneralConfig();
           }
         } finally {
-          if (generalSaveQueueRef.current === operation) {
+          if (!mountedRef.current) {
             generalSaveInFlightRef.current = false;
             if (
-              pendingExternalConfigReloadRef.current &&
-              generalSaveTimerRef.current === null &&
-              !generalConfigLoadInFlightRef.current
+              defaultGeneralSaveCoordinator.isLatest(operation) &&
+              generalSaveNotificationPendingRef.current
             ) {
-              pendingExternalConfigReloadRef.current = false;
-              void loadGeneralConfig();
+              generalSaveNotificationPendingRef.current = false;
+              dispatchSettingsConfigUpdated(configUpdateSource);
             }
+          } else if (defaultGeneralSaveCoordinator.isLatest(operation)) {
+            generalSaveInFlightRef.current = false;
+            finishGeneralSave();
           }
         }
       });
-      generalSaveQueueRef.current = operation;
-      await operation;
+    };
+
+    pendingGeneralSaveFlushRef.current = enqueueGeneralSave;
+    generalSaveTimerRef.current = window.setTimeout(() => {
+      generalSaveTimerRef.current = null;
+      pendingGeneralSaveFlushRef.current = null;
+      enqueueGeneralSave();
     }, 300);
 
     return undefined;
@@ -1458,6 +1559,7 @@ export function useSettingsPageController() {
     menuBarQuotaPlatform,
     menuBarAntigravityMetric,
     isMacOS,
+    isWindows,
     floatingCardShowOnStartup,
     startupMinimized,
     rememberMainWindowState,
@@ -1494,6 +1596,7 @@ export function useSettingsPageController() {
     codebuddyCnShareSessionsOnSwitch,
     zcodeAppPath,
     t3codeAppPath,
+    orcaAppPath,
     traeAppPath,
     traeSoloAppPath,
     traeCnAppPath,
@@ -1523,7 +1626,9 @@ export function useSettingsPageController() {
     topRightAdVisible,
     antigravityDualSwitchNoRestartEnabled,
     autoSwitchEnabled,
+    autoSwitchWeeklyResetFirst,
     autoSwitchThreshold,
+    agFamilySettings,
     agWindowThresholdsEnabled,
     agFiveHourThreshold,
     agWeeklyThreshold,
@@ -1532,6 +1637,7 @@ export function useSettingsPageController() {
     autoSwitchAccountScopeMode,
     autoSwitchSelectedAccountIds,
     codexAutoSwitchAccountScopeMode,
+    codexAutoSwitchWhileRunning,
     codexAutoSwitchSelectedAccountIds,
     quotaAlertEnabled,
     quotaAlertThreshold,
@@ -1595,21 +1701,6 @@ export function useSettingsPageController() {
     return () => window.removeEventListener(CURRENT_ACCOUNT_REFRESH_PREFERENCES_CHANGED_EVENT, reload);
   }, [currentAccountRefreshCustomMode]);
 
-  useEffect(() => {
-    const handleLanguageUpdated = (event: Event) => {
-      const detail = (event as CustomEvent<{ language?: string }>).detail;
-      if (!detail?.language) {
-        return;
-      }
-      setLanguage(normalizeLanguage(detail.language));
-    };
-
-    window.addEventListener('general-language-updated', handleLanguageUpdated);
-    return () => {
-      window.removeEventListener('general-language-updated', handleLanguageUpdated);
-    };
-  }, []);
-
   // 监听外部配置更新（如 QuickSettingsPopover 保存后同步）
   useEffect(() => {
     const handleConfigUpdated = (event: Event) => {
@@ -1617,21 +1708,27 @@ export function useSettingsPageController() {
       if (detail?.source === configUpdateSource) {
         return;
       }
-      if (
-        generalSaveTimerRef.current !== null ||
-        generalSaveInFlightRef.current ||
-        generalConfigLoadInFlightRef.current
-      ) {
-        pendingExternalConfigReloadRef.current = true;
+      pendingExternalConfigReloadRef.current = true;
+      reloadGeneralConfigWhenIdle();
+    };
+    const handleLanguageSyncRequested = (event: Event) => {
+      const detail = (event as CustomEvent<{ language?: string }>).detail;
+      if (!detail?.language || normalizeLanguage(detail.language) === language) {
         return;
       }
-      void loadGeneralConfig();
+      // An earlier write's notification may describe a superseded language.
+      event.preventDefault();
+      pendingExternalConfigReloadRef.current = true;
+      generalSaveNotificationPendingRef.current = true;
+      finishGeneralSave();
     };
     window.addEventListener('config-updated', handleConfigUpdated);
+    window.addEventListener('general-language-sync-requested', handleLanguageSyncRequested);
     return () => {
       window.removeEventListener('config-updated', handleConfigUpdated);
+      window.removeEventListener('general-language-sync-requested', handleLanguageSyncRequested);
     };
-  }, [configUpdateSource]);
+  }, [configUpdateSource, language]);
 
   // Serialize updater preference saves so the two toggles cannot overwrite each other.
   useEffect(() => {
@@ -1677,9 +1774,14 @@ export function useSettingsPageController() {
 
   useEffect(() => {
     let disposed = false;
+    let revision = 0;
     const checkResetTasks = () => {
+      const current = ++revision;
       void loadAntigravityWakeupState().then((state) => {
-        if (!disposed) setHasActiveResetTasks(hasActiveWakeupQuotaReset(state));
+        if (disposed || current !== revision) return;
+        const active = hasActiveWakeupQuotaReset(state);
+        setHasActiveResetTasks(active);
+        if (active) setAutoRefreshCustomMode(false);
       }).catch((error) => console.error('检测配额重置任务失败:', error));
     };
     checkResetTasks();
@@ -1739,8 +1841,14 @@ export function useSettingsPageController() {
     generalConfigLoadInFlightRef.current = true;
     setGeneralLoadFailed(false);
     try {
+      if (!generalSaveInFlightRef.current) {
+        await defaultGeneralSaveCoordinator.waitForIdle();
+        if (!mountedRef.current || loadVersion !== generalConfigLoadVersionRef.current) {
+          return;
+        }
+      }
       const config = await invoke<GeneralConfig>('get_general_config');
-      if (loadVersion !== generalConfigLoadVersionRef.current) {
+      if (!mountedRef.current || loadVersion !== generalConfigLoadVersionRef.current) {
         return;
       }
       if (
@@ -1820,6 +1928,7 @@ export function useSettingsPageController() {
       setCodebuddyCnShareSessionsOnSwitch(config.codebuddy_cn_share_sessions_on_switch ?? false);
       setZcodeAppPath(config.zcode_app_path || '');
       setT3codeAppPath(config.t3code_app_path || '');
+      setOrcaAppPath(config.orca_app_path || '');
       setT3codeAppUiInjectionEnabled(Boolean(config.t3code_app_ui_injection_enabled ?? true));
       setTraeAppPath(config.trae_app_path || '');
       setTraeSoloAppPath(config.trae_solo_app_path || '');
@@ -1893,6 +2002,13 @@ export function useSettingsPageController() {
       setAntigravityDualSwitchNoRestartEnabled(
         config.antigravity_dual_switch_no_restart_enabled ?? false
       );
+      setAgFamilySettings({
+        auto_switch_claude_enabled: config.auto_switch_claude_enabled ?? true,
+        auto_switch_claude_threshold: config.auto_switch_claude_threshold ?? null,
+        auto_switch_antigravity_enabled: config.auto_switch_antigravity_enabled ?? true,
+        auto_switch_antigravity_threshold: config.auto_switch_antigravity_threshold ?? null,
+      });
+      setAutoSwitchWeeklyResetFirst(config.auto_switch_weekly_reset_first ?? false);
       setAutoSwitchEnabled(config.auto_switch_enabled ?? false);
       setAutoSwitchThreshold(String(config.auto_switch_threshold ?? 20));
       setAgWindowThresholdsEnabled(config.auto_switch_window_thresholds_enabled ?? false);
@@ -1905,6 +2021,7 @@ export function useSettingsPageController() {
       );
       setAutoSwitchSelectedAccountIds(config.auto_switch_selected_account_ids ?? []);
       setCodexAutoSwitchEnabled(config.codex_auto_switch_enabled ?? false);
+      setCodexAutoSwitchWhileRunning(config.codex_auto_switch_while_running ?? false);
       setCodexAutoSwitchAccountScopeMode(
         normalizeAutoSwitchAccountScopeMode(config.codex_auto_switch_account_scope_mode),
       );
@@ -1988,14 +2105,7 @@ export function useSettingsPageController() {
         return;
       }
       generalConfigLoadInFlightRef.current = false;
-      if (
-        pendingExternalConfigReloadRef.current &&
-        generalSaveTimerRef.current === null &&
-        !generalSaveInFlightRef.current
-      ) {
-        pendingExternalConfigReloadRef.current = false;
-        void loadGeneralConfig();
-      }
+      reloadGeneralConfigWhenIdle();
     }
   };
 
@@ -2019,27 +2129,31 @@ export function useSettingsPageController() {
   };
 
   const loadGrokCliStatus = async () => {
+    const revision = grokPathRevision.current;
     try {
       const status = await invoke<GrokCliStatus>('grok_get_cli_status');
+      if (grokPathRevision.current !== revision) return;
       setGrokCliStatus(status);
       setGrokCliPath(status.configuredPath || '');
       setGrokCliStatusError(null);
     } catch (error) {
-      setGrokCliStatusError(String(error));
+      if (grokPathRevision.current === revision) setGrokCliStatusError(String(error));
     }
   };
 
   const saveGrokCliPath = async () => {
+    const revision = ++grokPathRevision.current;
     setGrokCliSaving(true);
     setGrokCliStatusError(null);
     try {
       const status = await invoke<GrokCliStatus>('grok_update_cli_runtime_config', {
         grokCliPath: grokCliPath.trim() || null,
       });
+      if (grokPathRevision.current !== revision) return;
       setGrokCliStatus(status);
       setGrokCliPath(status.configuredPath || '');
     } catch (error) {
-      setGrokCliStatusError(String(error));
+      if (grokPathRevision.current === revision) setGrokCliStatusError(String(error));
     } finally {
       setGrokCliSaving(false);
     }
@@ -2195,6 +2309,8 @@ export function useSettingsPageController() {
       setZcodeAppPath(path);
     } else if (target === 't3code') {
       setT3codeAppPath(path);
+    } else if (target === 'orca') {
+      setOrcaAppPath(path);
     } else if (isTraeAppPathTarget(target)) {
       setTraeAppPathValue(target, path);
       setTraeLaunchCandidatesTarget(target);
@@ -2238,6 +2354,8 @@ export function useSettingsPageController() {
         return 'ZCode';
       case 't3code':
         return 'T3 Code';
+      case 'orca':
+        return 'Orca';
       case 'trae':
       case 'trae_solo':
       case 'trae_cn':
@@ -2570,12 +2688,11 @@ export function useSettingsPageController() {
         <div className="row-label">
           <div className="row-title">{t('settings.general.currentAccountRefreshTitle')}</div>
           <div className="row-desc">
-            {currentRefreshAvailable
-              ? t('settings.general.currentAccountRefreshItemDesc')
-              : t(
-                'settings.general.currentAccountRefreshRequiresAutoRefresh',
-                '需先开启“配额自动刷新”后，才能设置当前账号刷新。',
-              )}
+            {t(resolveCurrentAccountRefreshDescription({
+              platform,
+              autoRefreshAvailable: currentRefreshAvailable,
+              quotaCapsuleSyncActive: antigravityQuotaCapsuleSyncActive,
+            }))}
           </div>
         </div>
         <div className="row-control">
@@ -2585,7 +2702,7 @@ export function useSettingsPageController() {
                 <input
                   type="number"
                   min={1}
-                  max={999}
+                  max={refreshLimit(platform)}
                   className="settings-select settings-select--input-mode settings-select--with-unit"
                   value={value}
                   placeholder={t('quickSettings.inputMinutes', '输入分钟数')}
@@ -2593,14 +2710,14 @@ export function useSettingsPageController() {
                     setCurrentAccountRefreshValue(platform, sanitizeNumberInput(event.target.value), false)
                   }
                   onBlur={() => {
-                    const normalized = normalizeNumberInput(value, 1, 999);
+                    const normalized = normalizeNumberInput(value, 1, refreshLimit(platform));
                     setCurrentAccountRefreshValue(platform, normalized);
                     setCurrentAccountRefreshCustomModeValue(platform, false);
                   }}
                   onKeyDown={(event) => {
                     if (event.key === 'Enter') {
                       event.preventDefault();
-                      const normalized = normalizeNumberInput(value, 1, 999);
+                      const normalized = normalizeNumberInput(value, 1, refreshLimit(platform));
                       setCurrentAccountRefreshValue(platform, normalized);
                       setCurrentAccountRefreshCustomModeValue(platform, false);
                     }
@@ -3352,8 +3469,11 @@ export function useSettingsPageController() {
     autoSwitchCreditsThresholdCustomMode,
     autoSwitchCreditsThresholdIsPreset,
     autoSwitchEnabled,
+    autoSwitchWeeklyResetFirst,
     autoSwitchSelectedAccountIds,
     autoSwitchThreshold,
+    agFamilySettings,
+    setAgFamilySettings,
     agWindowThresholdsEnabled,
     agFiveHourThreshold,
     agWeeklyThreshold,
@@ -3399,6 +3519,7 @@ export function useSettingsPageController() {
     codexAutoRefreshCustomMode,
     codexAutoRefreshIsPreset,
     codexAutoSwitchAccountScopeMode,
+    codexAutoSwitchWhileRunning,
     codexAutoSwitchEnabled,
     codexAutoSwitchSelectedAccountIds,
     codexGroups,
@@ -3573,6 +3694,7 @@ export function useSettingsPageController() {
     setAutoRefresh,
     setAutoRefreshCustomMode,
     setAutoSwitchAccountScopeMode,
+    setAutoSwitchWeeklyResetFirst,
     setAutoSwitchCreditsEnabled,
     setAutoSwitchCreditsThreshold,
     setAutoSwitchCreditsThresholdCustomMode,
@@ -3613,6 +3735,7 @@ export function useSettingsPageController() {
     setCodexAutoRefreshPlanTypes,
     setCodexAutoRefreshCustomMode,
     setCodexAutoSwitchAccountScopeMode,
+    setCodexAutoSwitchWhileRunning,
     setCodexAutoSwitchSelectedAccountIds,
     setCodexHideRelayQuota,
     setCodexLaunchCandidates,
@@ -3643,7 +3766,10 @@ export function useSettingsPageController() {
     setGhcpQuotaAlertThreshold,
     setGhcpQuotaAlertThresholdCustomMode,
     setGrokAutoRefresh,
-    setGrokCliPath,
+    setGrokCliPath: (path: string) => {
+      grokPathRevision.current++;
+      setGrokCliPath(path);
+    },
     setGrokCliStatusError,
     setGrokOpencodeAuthOverwriteOnSwitch,
     setGrokOpencodeSyncOnSwitch,
@@ -3746,6 +3872,8 @@ export function useSettingsPageController() {
     setZcodeAutoRefresh,
     setZcodeAutoRefreshCustomMode,
     setT3codeAppPath,
+    setOrcaAppPath,
+    orcaAppPath,
     setT3codeAppUiInjectionEnabled,
     setT3codeAutoRefresh,
     setT3codeAutoRefreshCustomMode,

@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import { emitAccountsChanged } from "../utils/accountSyncEvents";
+import { parseCodexSwitchAuthFailure } from "../utils/codexSwitchAuthFailure";
 import { CODEX_PATH_RECOVERY_CANCELLED, codexPathRecoveryKey, withCodexPathRecovery } from "../stores/useCodexPathRecoveryStore";
 import type {
   CodexLocalAccessChatMessage,
@@ -19,6 +21,7 @@ import type {
   CodexLocalAccessRoutingStrategy,
   CodexLocalAccessScope,
   CodexLocalAccessState,
+  CodexLocalAccessMemberSaveResult,
   CodexLocalAccessStatsWindow,
   CodexLocalAccessTestResult,
   CodexLocalAccessTimeoutPreset,
@@ -51,18 +54,24 @@ export async function getCodexLocalAccessState(): Promise<CodexLocalAccessState>
   return await invoke("codex_local_access_get_state");
 }
 
-export function refreshCodexModelData(): Promise<{
+interface CodexModelDataRefreshReport {
   modelsUpdated: boolean;
   pricesUpdated: boolean;
   modelError: string | null;
   priceError: string | null;
-}> {
-  return invoke("codex_local_access_refresh_model_data");
+  workbuddyError?: string | null;
+}
+
+export async function refreshCodexModelData(): Promise<CodexModelDataRefreshReport> {
+  const result = await invoke<CodexModelDataRefreshReport>("codex_local_access_refresh_model_data");
+  // Some providers can succeed even when another fails. Reload the saved
+  // directories in either case instead of leaving the account editor stale.
+  await emitAccountsChanged({ platformId: "codex", reason: "model-catalog-refresh" });
+  return result;
 }
 
 export async function saveCodexLocalAccessAccounts(
   accountIds: string[],
-  restrictFreeAccounts: boolean,
   backupAccountIds?: string[],
   preferredAccountIds?: string[],
   sessionAffinity?: boolean,
@@ -70,10 +79,10 @@ export async function saveCodexLocalAccessAccounts(
   imageGenerationAccountPolicies?: Record<string, CodexLocalAccessImageGenerationPolicy>,
   officialAccountBindings?: Record<string, string>,
   sessionIdentityMappingEnabled?: boolean,
-): Promise<CodexLocalAccessState> {
+  switchNoticeMode?: import("../types/codexLocalAccess").SwitchNoticeMode,
+): Promise<CodexLocalAccessMemberSaveResult> {
   return await invoke("codex_local_access_save_accounts", {
     accountIds,
-    restrictFreeAccounts,
     backupAccountIds: backupAccountIds ?? null,
     preferredAccountIds: preferredAccountIds ?? null,
     sessionAffinity: sessionAffinity ?? null,
@@ -81,6 +90,7 @@ export async function saveCodexLocalAccessAccounts(
     imageGenerationAccountPolicies: imageGenerationAccountPolicies ?? null,
     officialAccountBindings: officialAccountBindings ?? null,
     sessionIdentityMappingEnabled: sessionIdentityMappingEnabled ?? null,
+    switchNoticeMode: switchNoticeMode ?? null,
   });
 }
 
@@ -210,6 +220,10 @@ export async function getCodexLocalAccessRequestDetail(
   return await invoke("codex_local_access_get_request_detail", { requestId });
 }
 
+export async function clearCodexLocalAccessRequestAffinity(requestId: string, sequence: number): Promise<void> {
+  return await invoke("codex_local_access_clear_request_affinity", { requestId, sequence });
+}
+
 export async function getCodexLocalAccessRequestPayloadLogging(): Promise<boolean> {
   return await invoke("codex_local_access_get_request_payload_logging");
 }
@@ -329,6 +343,7 @@ export async function updateCodexLocalAccessRoutingOptions(payload: {
   sessionAffinity: boolean;
   sessionAffinityTtlMs: number;
   responsesWebsocketsEnabled: boolean;
+  switchNoticeMode?: import("../types/codexLocalAccess").SwitchNoticeMode;
   maxRetryCredentials: number;
   maxRetryIntervalMs: number;
   disableCooling: boolean;
@@ -463,6 +478,7 @@ export async function updateCodexLocalAccessApiKey(
     modelPrefix?: string | null;
     allowedModels?: string[] | null;
     excludedModels?: string[] | null;
+    switchNoticeMode?: import("../types/codexLocalAccess").SwitchNoticeMode | "inherit";
     maxReasoningEffort?: import("../types/codexLocalAccess").CodexApiKeyReasoningCeiling | "";
     tokenLimit?: number | null;
     budget?: import('../types/codexRemoteService').CodexApiKeyBudget;
@@ -477,6 +493,7 @@ export async function updateCodexLocalAccessApiKey(
     modelPrefix: payload.modelPrefix ?? null,
     allowedModels: payload.allowedModels ?? null,
     excludedModels: payload.excludedModels ?? null,
+    switchNoticeMode: payload.switchNoticeMode ?? null,
     maxReasoningEffort: payload.maxReasoningEffort ?? null,
     tokenLimit: payload.tokenLimit ?? null,
     budget: payload.budget ?? null,
@@ -559,6 +576,8 @@ export async function activateCodexLocalAccess(
     if (attempted && String(error).replace(/^Error:\s*/, "") === CODEX_PATH_RECOVERY_CANCELLED) {
       cancelLaunchProgress();
     }
+    const authFailure = parseCodexSwitchAuthFailure(error);
+    if (authFailure) throw new Error(authFailure.message);
     throw error;
   } finally {
     console.info(
@@ -566,6 +585,10 @@ export async function activateCodexLocalAccess(
       { elapsedMs: Math.round(performance.now() - startedAt) },
     );
   }
+}
+
+export function listCodexLocalAccessTestModels(): Promise<string[]> {
+  return invoke("codex_local_access_test_models");
 }
 
 export async function testCodexLocalAccess(): Promise<CodexLocalAccessTestResult> {

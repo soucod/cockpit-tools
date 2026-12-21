@@ -235,6 +235,8 @@ pub struct GeneralConfig {
     pub zcode_app_path: String,
     /// T3 Code 启动路径（为空则使用默认路径）
     pub t3code_app_path: String,
+    /// Orca 启动路径（为空则使用默认路径）
+    pub orca_app_path: String,
     /// Trae 启动路径（为空则使用默认路径）
     pub trae_app_path: String,
     /// Trae Windows 应用扫描范围（每行一个目录）
@@ -296,8 +298,14 @@ pub struct GeneralConfig {
     pub antigravity_dual_switch_no_restart_enabled: bool,
     /// 是否启用自动切号
     pub auto_switch_enabled: bool,
+    #[serde(default)]
+    pub auto_switch_weekly_reset_first: bool,
     /// 自动切号阈值（百分比）
     pub auto_switch_threshold: i32,
+    pub auto_switch_claude_enabled: bool,
+    pub auto_switch_claude_threshold: Option<i32>,
+    pub auto_switch_antigravity_enabled: bool,
+    pub auto_switch_antigravity_threshold: Option<i32>,
     /// 是否启用 Credits 阈值自动切号
     pub auto_switch_credits_enabled: bool,
     /// Credits 自动切号阈值（剩余值）
@@ -318,6 +326,7 @@ pub struct GeneralConfig {
     pub auto_switch_selected_account_ids: Vec<String>,
     /// 是否启用 Codex 自动切号
     pub codex_auto_switch_enabled: bool,
+    pub codex_auto_switch_while_running: bool,
     /// Codex 短周期自动切号阈值；缺少时长时用于 primary_window（百分比）
     pub codex_auto_switch_primary_threshold: i32,
     /// Codex 周额度自动切号阈值；缺少时长时用于 secondary_window（百分比）
@@ -936,6 +945,15 @@ fn cache_antigravity_installed_version_info(
     }
 }
 
+// Diagnostics must never queue behind a metadata update or trigger a new probe.
+pub(crate) fn cached_antigravity_switch_versions() -> (Option<String>, Option<String>) {
+    let Ok(cache) = antigravity_version_cache().try_lock() else {
+        return (None, None);
+    };
+    let version = |key: &str| cache.get(key).map(|info| info.version.clone());
+    (version("antigravity"), version("antigravity_ide"))
+}
+
 pub fn get_cached_antigravity_installed_version_info_for_target(
     target: Option<&str>,
 ) -> Option<AntigravityInstalledVersionInfo> {
@@ -1179,6 +1197,9 @@ fn antigravity_ide_version_uses_shared_credentials(version: &str) -> Option<bool
     Some((major, minor) >= (2, 6))
 }
 
+#[path = "antigravity_client_version.rs"]
+pub(crate) mod antigravity_client_version;
+
 pub(crate) fn antigravity_desktop_version_at(root: &Path) -> Option<String> {
     #[cfg(target_os = "macos")]
     return read_antigravity_macos_bundle_metadata(root).map(|info| info.version);
@@ -1233,7 +1254,7 @@ pub fn resolve_antigravity_installed_version_info_for_target(
     )
 }
 
-fn resolve_antigravity_installed_version_info_quick_for_target(
+pub(crate) fn resolve_antigravity_installed_version_info_quick_for_target(
     target: Option<&str>,
 ) -> Option<AntigravityInstalledVersionInfo> {
     detect_and_cache_antigravity_installed_version_info_for_target(
@@ -1378,6 +1399,7 @@ fn is_general_config_patch_field(key: &str) -> bool {
             | "qoder_cn_app_path"
             | "zcode_app_path"
             | "t3code_app_path"
+            | "orca_app_path"
             | "trae_app_path"
             | "trae_solo_app_path"
             | "trae_cn_app_path"
@@ -1417,7 +1439,12 @@ fn is_general_config_patch_field(key: &str) -> bool {
             | "top_right_ad_visible"
             | "antigravity_dual_switch_no_restart_enabled"
             | "auto_switch_enabled"
+            | "auto_switch_weekly_reset_first"
             | "auto_switch_threshold"
+            | "auto_switch_claude_enabled"
+            | "auto_switch_claude_threshold"
+            | "auto_switch_antigravity_enabled"
+            | "auto_switch_antigravity_threshold"
             | "auto_switch_credits_enabled"
             | "auto_switch_credits_threshold"
             | "auto_switch_window_thresholds_enabled"
@@ -1428,6 +1455,7 @@ fn is_general_config_patch_field(key: &str) -> bool {
             | "auto_switch_account_scope_mode"
             | "auto_switch_selected_account_ids"
             | "codex_auto_switch_enabled"
+            | "codex_auto_switch_while_running"
             | "codex_auto_switch_primary_threshold"
             | "codex_auto_switch_secondary_threshold"
             | "codex_auto_switch_account_scope_mode"
@@ -1507,6 +1535,8 @@ fn apply_general_config_updates(
     }
     let mut next: UserConfig = serde_json::from_value(value)
         .map_err(|error| format!("通用配置字段类型无效: {}", error))?;
+    next.auto_switch_claude_threshold = next.auto_switch_claude_threshold.map(|value| value.clamp(0, 100));
+    next.auto_switch_antigravity_threshold = next.auto_switch_antigravity_threshold.map(|value| value.clamp(0, 100));
 
     if updates.contains_key("language") {
         next.language = next.language.to_lowercase();
@@ -1597,6 +1627,7 @@ fn apply_general_config_updates(
     normalize_app_path_field!("qoder_cn_app_path", qoder_cn_app_path);
     normalize_app_path_field!("zcode_app_path", zcode_app_path);
     normalize_app_path_field!("t3code_app_path", t3code_app_path);
+    normalize_app_path_field!("orca_app_path", orca_app_path);
     normalize_app_path_field!("trae_app_path", trae_app_path);
     normalize_app_path_field!("trae_solo_app_path", trae_solo_app_path);
     normalize_app_path_field!("trae_cn_app_path", trae_cn_app_path);
@@ -1678,4 +1709,52 @@ fn apply_general_config_updates(
 
     *current = next;
     Ok(())
+}
+
+#[test]
+fn codex_auto_switch_while_running_is_opt_in_and_patchable() {
+    let key = "codex_auto_switch_while_running";
+    let mut saved = serde_json::to_value(UserConfig::default()).unwrap();
+    assert_eq!(
+        saved.as_object_mut().unwrap().remove(key),
+        Some(false.into())
+    );
+    saved["codex_auto_switch_enabled"] = true.into();
+    let mut config: UserConfig = serde_json::from_value(saved).unwrap();
+    assert!(!config.codex_auto_switch_while_running);
+    for enabled in [true, false] {
+        let updates = JsonMap::from_iter([(key.to_owned(), enabled.into())]);
+        apply_general_config_updates(&mut config, &updates).unwrap();
+        assert_eq!(config.codex_auto_switch_while_running, enabled);
+        assert!(config.codex_auto_switch_enabled);
+        config.codex_launch_on_switch = false;
+        assert!(!config.allows_codex_active_switch());
+        config.codex_launch_on_switch = true;
+        assert_eq!(config.allows_codex_active_switch(), enabled);
+        config.codex_auto_switch_enabled = false;
+        assert!(!config.allows_codex_active_switch());
+        config.codex_auto_switch_enabled = true;
+    }
+}
+
+#[cfg(test)]
+mod antigravity_quota_query_tests {
+    use super::*;
+
+    #[test]
+    fn retired_agy_setting_is_ignored_on_load_and_cannot_be_updated() {
+        for key in ["antigravity_quota_use_agy", "antigravity_quota_agy_only"] {
+            let mut saved = serde_json::to_value(UserConfig::default()).unwrap();
+            saved["auto_refresh_minutes"] = 9.into();
+            for enabled in [true, false] {
+                saved[key] = enabled.into();
+                let mut config: UserConfig = serde_json::from_value(saved.clone()).unwrap();
+                assert_eq!(config.auto_refresh_minutes, 9);
+                assert!(serde_json::to_value(&config).unwrap().get(key).is_none());
+
+                let updates = JsonMap::from_iter([(key.to_owned(), enabled.into())]);
+                assert!(apply_general_config_updates(&mut config, &updates).is_err());
+            }
+        }
+    }
 }

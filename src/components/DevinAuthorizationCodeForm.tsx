@@ -1,5 +1,6 @@
-import { openUrl } from '@tauri-apps/plugin-opener';
-import { Check, Globe, RefreshCw } from 'lucide-react';
+import { ExternalAuthorizationAction } from './authorization/ExternalAuthorizationAction';
+import { openAuthorizationLink } from '../services/authorizationBrowserService';
+import { Check, RefreshCw } from 'lucide-react';
 import { useId, useRef, useState, type FormEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { addWindsurfAccountWithDevinCode } from '../services/windsurfService';
@@ -18,7 +19,7 @@ function createAuthorizationUrl() {
   return url.toString();
 }
 
-export function DevinAuthorizationCodeForm({ onAuthorized }: { onAuthorized: () => void }) {
+export function DevinAuthorizationCodeForm({ onAuthorized }: { onAuthorized: (accountId: string) => void }) {
   const { t } = useTranslation();
   const inputId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -30,15 +31,11 @@ export function DevinAuthorizationCodeForm({ onAuthorized }: { onAuthorized: () 
   const [codeRejected, setCodeRejected] = useState(false);
   const error = useModalErrorState();
 
-  async function openAuthorizationPage() {
+  async function openAuthorizationPage(browserId: string | null) {
     error.clear();
     setCodeRejected(false);
     setAuthorized(false);
-    try {
-      await openUrl(authorizationUrl);
-    } catch {
-      error.report(t('windsurf.devinAuth.openFailed'));
-    }
+    await openAuthorizationLink(browserId, authorizationUrl);
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -50,8 +47,9 @@ export function DevinAuthorizationCodeForm({ onAuthorized }: { onAuthorized: () 
     setAuthorized(false);
     setCodeRejected(false);
     error.clear();
+    let accountId: string;
     try {
-      await addWindsurfAccountWithDevinCode(authorizationCode);
+      accountId = await addWindsurfAccountWithDevinCode(authorizationCode);
     } catch (failure) {
       switch (failure) {
         case 'devin_desktop_code_rejected':
@@ -76,16 +74,15 @@ export function DevinAuthorizationCodeForm({ onAuthorized }: { onAuthorized: () 
     setCode('');
     setAuthorizationUrl(createAuthorizationUrl());
     setAuthorized(true);
-    onAuthorized();
+    onAuthorized(accountId);
   }
 
   return (
     <form className="add-section" aria-busy={submitting} onSubmit={(event) => void submit(event)}>
       <p className="section-desc">{t('windsurf.devinAuth.desc')}</p>
       <AuthorizationLinkField key={authorizationUrl} url={authorizationUrl} disabled={submitting} />
-      <button className="btn btn-secondary btn-full" type="button" disabled={submitting} onClick={() => void openAuthorizationPage()}>
-        <Globe size={16} />{t('common.shared.oauth.openBrowser')}
-      </button>
+      <ExternalAuthorizationAction platform="devin" variant="secondary"
+        disabled={submitting} onOpen={openAuthorizationPage} />
       <div className="oauth-url-section">
         <label className="oauth-url-label" htmlFor={inputId}>{t('windsurf.devinAuth.codeLabel')}</label>
         <div className="oauth-url-box windsurf-devin-code-input">

@@ -7,7 +7,7 @@
 [![GitHub release](https://img.shields.io/github/v/release/jlcodes99/cockpit-tools?style=flat)](https://github.com/jlcodes99/cockpit-tools/releases)
 [![GitHub issues](https://img.shields.io/github/issues/jlcodes99/cockpit-tools)](https://github.com/jlcodes99/cockpit-tools/issues)
 
-一款**通用的 AI IDE 账号管理工具**，目前支持 **Antigravity IDE**、**Codex**、**GitHub Copilot**、**Windsurf**、**Kiro**、**Cursor**、**Grok CLI**、**CodeBuddy**、**CodeBuddy CN**、**Qoder**、**Qoder CN**、**Trae**、**TraeWork**、**Trae CN**、**TraeWork CN**、**Zed**、**ZCode** 和 **WorkBuddy AI**，并支持多账号多实例并行运行。
+一款**通用的 AI IDE 账号管理工具**，目前支持 **Antigravity IDE**、**Codex**、**GitHub Copilot**、**Windsurf**、**Kiro**、**Cursor**、**Grok CLI**、**CodeBuddy**、**CodeBuddy CN**、**Qoder**、**Qoder CN**、**Trae**、**TraeWork**、**Trae CN**、**TraeWork CN**、**Zed**、**ZCode**、**T3 Code**、**Orca** 和 **WorkBuddy AI**，并支持多账号多实例并行运行。
 
 
 > 本工具旨在帮助用户高效管理多个 AI IDE 账号，支持一键切换、配额监控、自动唤醒与应用多开并行运行，助您充分利用不同账号的资源。
@@ -19,6 +19,8 @@
 **Gemini 桌面版**（仅 macOS）支持账号授权、额度和 AI 点数查询、切号和启动，以及账号备注的 JSON 导入和导出。
 
 **T3 Code**：在统一列表中管理已接入的提供方账号，添加、移除或设置默认账号，并查看真实订阅与剩余额度。启动 T3 Code 后，可在聊天输入框查看当前账号的额度。
+
+**Orca**：支持默认实例 9 个受支持平台的账号关联（含本地 Codex API 服务）、工作区与运行参数管理、账号代理同步、本机 Orca Codex / Claude Code 配置导入，以及本地 Token 用量统计和仪表盘 / 托盘配额展示。
 
 **语言**：支持 18 种语言
 
@@ -74,6 +76,7 @@
 
 - **统一账号入口**：从账号页打开启动弹框，选择 Antigravity、Antigravity IDE 或官方 CLI（`agy`）。可以仅切号，也可以切号后启动。CLI 支持指定工作目录。
 - **共享登录**：IDE 2.6 起，默认 IDE、采用系统凭据的 App 和使用 Google 登录的 `agy` 可以共用登录凭据。旧版 IDE 使用独立的本地登录状态。
+- **CLI 独立登录**：选择账号 → Antigravity CLI → 勾选「为 CLI 使用独立登录」→「独立启动」。可在桌面端保持账号 A，同时用账号 B、C 分别运行官方 `agy`（1.5.22 起）。每个账号使用单独的主目录、配置、历史和本地登录文件，工作目录仍可自选。移入回收站时会尝试清除该账号的独立登录文件，保留历史。已运行的进程不会被强制退出。未勾选时沿用共享登录。
 - **多种导入**：支持 OAuth 授权、Refresh Token、插件同步
 - **唤醒任务**：定时唤醒 AI 模型，提前触发配额重置周期
 
@@ -112,11 +115,17 @@
 
 #### 3.1 Codex 应用多开
 
+**Windows 插件授权**　部分插件通过浏览器回到 `codex://`，Windows 可能启动默认实例。若发起连接的实例仍显示未连接，且默认实例日志出现 `pending_state_missing`，请在默认实例使用目标账号发起并完成连接。需要在独立实例访问 GitHub 时，可在该实例单独配置 GitHub MCP Server（STDIO）并完成其自身授权。这不会连接桌面版 GitHub 插件。请勿复制或转发授权回调链接。
+
 Codex 同样支持多账号多实例并行运行。比如同时打开两个 Codex，分别绑定不同账号，分别处理不同项目，互不影响。
 
 - **独立账号**：每个实例绑定不同账号并独立运行
 - **并行项目**：多实例同时处理不同任务/项目
 - **参数隔离**：支持自定义实例目录与启动参数
+- **批量续跑** 在「应用多开 → 会话续跑」选择桌面实例，启用续跑，将目标设为「停止前所有正在执行的会话」并填写提示词。通过 Cockpit 切号、重启或先停止再启动时，前后台会话会按实例分别核对。只向本次中断且未自行恢复的原会话各发送一次提示。已结束、有新回合、仍在运行或等待审批及输入的任务会跳过。
+- **运行中自动切号** 默认关闭。默认桌面实例启用自动切号和切号后启动 Codex 后，可在快捷设置开启「允许任务运行期间自动切号」。达到阈值且有可用账号时，倒计时期间可取消或选择等任务结束。此时按实际中断的会话恢复，使用已启用的续跑提示，否则使用默认提示。原有四种目标在其他操作中保持原行为。
+
+启动进度会逐条显示恢复结果。可取消尚未发送的提示，或单独重试确认未发送成功的会话。结果不确定时请先核对原会话，Cockpit 不会重发可能已送达的请求。上述功能依赖 Cockpit 启动的桌面实例，无法完整识别运行状态时不会强制自动切号。
 
 > ![Codex Instances](docs/images/codex_instances.png)
 
@@ -315,6 +324,7 @@ Grok CLI 默认实例通常直接沿用官方 `~/.grok` 目录，启动时不设
   - 系统应用数据目录下 `com.jlcodes.cockpit-tools`：宿主应用的 WebView 状态等；历史 `com.antigravity.cockpit-tools` 目录仅用于旧数据兼容导入
 - **Grok CLI 凭据不加密**：access token/refresh token 以明文 JSON 保存在本机，主要依赖操作系统账号隔离与本地文件权限保护；Unix 系统上凭据目录设为 `0700`、凭据文件设为 `0600`。脱敏导出不包含 token，不能作为登录备份
 - **WebSocket 默认仅本机访问**：监听 `127.0.0.1`，默认端口 `19528`，可在设置中关闭或改端口。
+  首选端口被占用时，备用端口也仅监听 `127.0.0.1`。WSL 插件无法通过 Windows 主机的局域网或虚拟网卡地址连接，请在 Windows 上运行插件，或使用能访问 Windows 回环地址的 WSL 网络配置。
 - **什么时候会联网**：OAuth 登录、Token 刷新、配额查询、版本更新检查等官方接口请求。
 - **macOS 隐私权限弹窗说明**：在 Cockpit Tools 中启动 Codex/agent 后，如果 agent 执行的 shell 命令访问桌面、文稿、下载、照片等受保护目录，macOS 可能会把权限请求显示为“Cockpit Tools 想要访问……”。这是因为这些命令是 Cockpit Tools 启动的子进程，系统会把权限归因到宿主应用；这不等同于 Cockpit Tools 主程序主动扫描这些目录。是否允许取决于你是否信任当前 agent 任务和它将要执行的命令；不确定时可以选择拒绝，或先把项目放在普通工作目录中运行。
 - **实用安全建议**：
@@ -466,6 +476,8 @@ npm run tauri build
 
 ### 命令行
 
+macOS 和 Windows 桌面包随附 `cockpit-cli`。打开 **设置 → 关于 → 命令行工具**，选择 **安装命令**，按需 **加入 PATH**，再打开一个新终端。设置页可复制验证命令。
+
 从带有 CLI 附件的 [GitHub Release](https://github.com/jlcodes99/cockpit-tools/releases) 下载 `cockpit-cli_<版本>_linux_<架构>.tar.gz`。按机器选择 `x86_64` 或 `aarch64`，解压后运行 `./cockpit-cli list codex --json`。发布构建使用 Ubuntu 22.04（x86_64）和 Ubuntu 24.04（aarch64），运行需要系统提供 OpenSSL 3 运行库，无需桌面环境。
 
 也可以从源码运行。脚本可用 `--json` 读取标准输出，失败时检查非零退出码和标准错误。
@@ -497,12 +509,27 @@ cockpit-cli api-service remove "服务成员账号ID" --json
 
 - `account platforms` 列出可用目标 ID。`account list` 返回账号 ID、显示信息、原始套餐和标签。额度与切号使用所选目标的精确账号 ID。
 - `account quota` 读取已保存的额度。支持实时刷新的账号可加 `--refresh`。结果的 `quota.status` 为 `available`、`stale`、`failed` 或 `unavailable`，`quota.data` 随平台变化。上游未提供额度时保留未知状态。
-- `account switch` 复用各平台的默认客户端切号流程，部分平台会启动或重启客户端。Codex 和 Antigravity 桌面版的外部切号只应用凭据。Grok 使用独立目录时返回 `account_profile_prepared`。客户端凭据已写入但后续操作出现问题时，可检查返回的 `warnings` 或错误码。
+- `account switch <目标> <账号 ID> --json` 复用目标客户端的切号流程。加 `--launch` 可明确要求启动或重启，例如 `cockpit-cli account switch codex <账号 ID> --launch --json`。省略时使用该平台原有行为。用 `cockpit-cli account codex-status --json` 查看默认 Codex 实例的绑定和运行状态。通过返回的 `effect`、`warnings` 或错误码核对结果。
+- `cockpit-cli t3code instances --json` 列出 T3 Code 实例。`cockpit-cli t3code providers --json` 查看默认实例的提供方绑定、可选账号和缓存额度。`cockpit-cli t3code switch antigravity <账号 ID> --json` 修改默认 Antigravity 提供方账号。用 `--instance` 指定 T3 Code 实例，或用 `--provider` 指定提供方实例。已有并行提供方的账号可以排队设为默认。
 - `codebuddy_cn` 和 `codebuddy_cn_cli` 的 `account list` 都列出所有已保存的国内站账号，每个账号附带缓存积分摘要。两个目标的 `account quota` 都返回同一格式的积分包明细，`platform` 为 `codebuddy_cn`，`--refresh` 可刷新数据。`quota.data` 包含剩余积分、24 小时内到期的积分和最近已知到期时间。时间戳以毫秒为单位。`unlimited: true` 表示额度不限，`expiryComplete: false` 表示到期数据不全。
 - 两种查询的 `rateLimit` 来自 Cockpit 已有的模型探测结果和关联的本地 WorkBuddy 日志。每条记录包括模型（已知时）、预计恢复时间 `resetAtMs` 和确认恢复时间 `recoveredAtMs`。`reset_elapsed` 表示已到预计恢复时间，仍待确认。`not_observed` 表示没有近期记录，`unavailable` 表示暂时无法读取。查询不会发起模型探测。
 - `account switch codebuddy_cn_cli` 需要本机已安装 CodeBuddy Code CLI，且运行支持该目标的新版 Cockpit 桌面端。命令使用列表中的账号 ID，在 Cockpit 配置的终端里启动国内站 CLI。账号选择只对这次启动生效。返回 `cli_launch_dispatched` 表示启动命令已交给终端。
 - `api-service members` 列出全局 API 服务成员，包含成员账号 ID、来源账号 ID、接入方式和暂停状态。`add` 通过现有本地接入规则加入已保存的 Codex 账号，返回新增 ID 和跳过原因。`remove` 使用成员列表中的 `accountId`，返回实际移出的成员 ID，保留原账号。
 - 新命令在标准输出返回 JSON，`--json` 时使用单行格式。失败通过非零退出码和标准错误返回。旧的顶层 `list` 和 `switch` 仍可用于其原有平台的无桌面操作。
+
+#### 本机 MCP 与技能
+
+安装命令行工具后，可用 **复制接入提示词** 一起配置 MCP 和 Skill，也可分别复制各自的提示词。把提示词交给同一台电脑上的 AI 客户端执行。调用 MCP 的 `check_connection` 或运行 `cockpit-cli doctor --json`，可验证与当前数据配置下的 Cockpit 桌面端的连接。
+
+在 macOS 或 Windows 的 **设置 → 关于 → 命令行工具** 安装或更新命令，然后复制 **Codex 配置** 或 **MCP JSON** 到客户端。也可以手动配置本机 MCP 客户端启动 `cockpit-cli mcp`，使用 CLI 的绝对路径。例如在 Codex 中：
+
+```bash
+codex mcp add cockpit-tools -- "/绝对路径/cockpit-cli" mcp
+```
+
+账号操作使用同机、同用户、同数据目录的 Cockpit 桌面端。工具沿用现有 CLI 的结果，可查询平台、账号、已保存的额度，按需请求实时刷新，切换账号，以及查询、添加和移出 Codex API 服务成员。`list_platforms` 可查看 CLI 自身支持的目标。切号可能启动或重启相应客户端，工具会返回执行结果和警告。
+
+选择 **导出技能** 保存 `SKILL.md`，或运行 `cockpit-cli skill` 获取同一份 [cockpit-local 技能](skills/cockpit-local/SKILL.md)。将文件放进 AI 客户端使用的 `cockpit-local` 技能目录。技能可以使用已连接的 MCP，也可以通过 CLI 的 `--json` 参数调用同一组操作。
 
 ---
 

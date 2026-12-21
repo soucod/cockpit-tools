@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{ErrorKind, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::ErrorKind;
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -246,17 +246,15 @@ fn hydrate_oauth_state_if_missing() {
     }
 }
 
-fn set_oauth_state(state: Option<OAuthState>) {
-    {
-        let mut guard = OAUTH_STATE.lock().unwrap();
-        *guard = state.clone();
+fn install_oauth_state(state: OAuthState, proxy: Option<PendingOAuthProxy>) -> Result<(), String> {
+    let mut guard = OAUTH_STATE.lock().unwrap();
+    if guard.is_some() {
+        return Err("PROXY_OAUTH_SESSION_ACTIVE".into());
     }
-    persist_state_to_disk(state.as_ref());
-    if state.is_none() {
-        if let Ok(mut pending) = OAUTH_PROXY.lock() {
-            pending.take();
-        }
-    }
+    *OAUTH_PROXY.lock().map_err(|_| "PROXY_OAUTH_UNAVAILABLE")? = proxy;
+    *guard = Some(state);
+    persist_state_to_disk(guard.as_ref());
+    Ok(())
 }
 
 fn active_proxy(login_id: &str) -> Result<(String, String, String), String> {
@@ -657,7 +655,7 @@ pub async fn start_device_auth(
         exchange_redirect_uri: Some(DEVICE_EXCHANGE_REDIRECT_URI.to_string()),
         proxy_required: false,
     };
-    set_oauth_state(Some(state));
+    install_oauth_state(state, None)?;
     tokio::spawn(poll_device_token(
         login_id.clone(),
         device_auth_id,
@@ -671,14 +669,6 @@ pub async fn start_device_auth(
         verification_url: DEVICE_VERIFICATION_URL.to_string(),
         poll_interval_seconds,
     })
-}
-
-fn notify_cancel(port: u16) {
-    if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
-        let _ = stream
-            .write_all(b"GET /cancel HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-        let _ = stream.flush();
-    }
 }
 
 fn decode_query_component(value: &str) -> String {
@@ -797,6 +787,37 @@ fn official_client_stable_id() -> String {
     }
 }
 
+use super::authorization_browser as browser;
+
+fn browser_authorization_url(pending: &OAuthState, login_id: &str) -> Result<String, String> {
+    if pending.login_id != login_id
+        || pending.expires_at <= now_timestamp()
+        || pending.code.is_some()
+        || pending.device_auth_id.is_some()
+        || pending.proxy_required
+    {
+        return Err("CODEX_PRIVATE_BROWSER_SESSION_INVALID".into());
+    }
+    Ok(pending.auth_url.clone())
+}
+
+pub(crate) fn open_oauth_browser(login_id: &str, browser_id: &str) -> Result<(), String> {
+    hydrate_oauth_state_if_missing();
+    let auth_url = {
+        let state = OAUTH_STATE.lock().map_err(|_| "AUTHORIZATION_BROWSER_OPEN_FAILED")?;
+        let pending = state.as_ref().ok_or("CODEX_PRIVATE_BROWSER_SESSION_INVALID")?;
+        browser_authorization_url(pending, login_id)?
+    };
+    let link = browser::web_url(&auth_url)?;
+    if link.scheme() != "https"
+        || link.host_str() != Some("chatgpt.com")
+        || link.path() != "/codex/desktop-auth"
+    {
+        return Err("CODEX_PRIVATE_BROWSER_SESSION_INVALID".into());
+    }
+    browser::open_browser(browser_id, &link)
+}
+
 /// 将授权地址包装成官方桌面使用的 hosted login 地址。
 fn hosted_auth_url(auth_url: &str) -> String {
     format!(
@@ -804,6 +825,26 @@ fn hosted_auth_url(auth_url: &str) -> String {
         OFFICIAL_HOSTED_AUTH_ENDPOINT,
         urlencoding::encode(auth_url)
     )
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_browser_uses_only_the_active_browser_login() {
+    let mut state: OAuthState = serde_json::from_value(serde_json::json!({
+        "login_id": "active", "auth_url": hosted_auth_url("https://auth.openai.com/oauth/authorize"),
+        "redirect_uri": "http://localhost:1455/auth/callback",
+        "code_verifier": "test", "state": "state", "port": 1455, "expires_at": now_timestamp() + 60,
+    })).unwrap();
+    assert_eq!(browser_authorization_url(&state, "active").unwrap(), state.auth_url);
+    assert!(browser_authorization_url(&state, "another").is_err());
+    state.device_auth_id = Some("device".to_string());
+    assert!(browser_authorization_url(&state, "active").is_err());
+    state.device_auth_id = None;
+    state.proxy_required = true;
+    assert!(browser_authorization_url(&state, "active").is_err());
+    state.proxy_required = false;
+    state.expires_at = 0;
+    assert!(browser_authorization_url(&state, "active").is_err());
 }
 
 fn authorize_url_matches_pending(url: &Url, pending: &OAuthState) -> bool {
@@ -1030,37 +1071,6 @@ fn windows_default_browser_prog_id() -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn expand_windows_env_vars(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(start) = rest.find('%') {
-        out.push_str(&rest[..start]);
-        let after_start = &rest[start + 1..];
-        if let Some(end) = after_start.find('%') {
-            let var_name = &after_start[..end];
-            if !var_name.is_empty() {
-                if let Some(val) = std::env::var_os(var_name) {
-                    out.push_str(&val.to_string_lossy());
-                    rest = &after_start[end + 1..];
-                    continue;
-                }
-            }
-            out.push('%');
-            out.push_str(var_name);
-            out.push('%');
-            rest = &after_start[end + 1..];
-        } else {
-            out.push('%');
-            out.push_str(after_start);
-            rest = "";
-            break;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-#[cfg(target_os = "windows")]
 fn windows_prog_id_executable(prog_id: &str) -> Option<std::path::PathBuf> {
     let trimmed_id = prog_id.trim();
     if trimmed_id.is_empty() {
@@ -1083,7 +1093,7 @@ fn windows_prog_id_executable(prog_id: &str) -> Option<std::path::PathBuf> {
         let trimmed = value.trim();
         (!trimmed.is_empty()).then_some(trimmed)
     })?;
-    let expanded = expand_windows_env_vars(command_line);
+    let expanded = browser::expand_windows_env_vars(command_line);
     parse_windows_command_executable(&expanded).filter(|path| path.is_file())
 }
 
@@ -1337,14 +1347,6 @@ fn linux_browser_names(desktop_id: &str) -> &[&str] {
 }
 
 #[cfg(target_os = "linux")]
-fn find_binary_in_path(name: &str) -> Option<std::path::PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
-}
-
-#[cfg(target_os = "linux")]
 fn open_linux_private_browser(
     auth_url: &str,
 ) -> Result<(std::path::PathBuf, PrivateBrowserKind), String> {
@@ -1365,13 +1367,13 @@ fn open_linux_private_browser(
         .and_then(|desktop_id| {
             linux_browser_names(&desktop_id).iter().find_map(|binary| {
                 let kind = PrivateBrowserKind::from_system_identifier(binary)?;
-                find_binary_in_path(binary).map(|path| (path, kind))
+                browser::find_binary_in_path(binary).map(|path| (path, kind))
             })
         })
         .or_else(|| {
             candidates
                 .iter()
-                .find_map(|(binary, kind)| find_binary_in_path(binary).map(|path| (path, *kind)))
+                .find_map(|(binary, kind)| browser::find_binary_in_path(binary).map(|path| (path, *kind)))
         })
         .ok_or_else(|| "CODEX_PRIVATE_BROWSER_UNAVAILABLE".to_string())?;
 
@@ -1446,27 +1448,54 @@ fn to_start_response(
     }
 }
 
-fn clear_oauth_state_if_matches(expected_state: &str, expected_login_id: &str) {
-    let should_clear = {
-        let oauth_state = OAUTH_STATE.lock().unwrap();
-        oauth_state
-            .as_ref()
-            .is_some_and(|s| s.state == expected_state && s.login_id == expected_login_id)
-    };
-    if should_clear {
-        set_oauth_state(None);
+fn take_matching_login(
+    pending: &mut Option<OAuthState>,
+    login_id: Option<&str>,
+    state: Option<&str>,
+) -> Result<Option<OAuthState>, String> {
+    let Some(current) = pending.as_ref() else { return Ok(None) };
+    if login_id.is_some_and(|id| id != current.login_id)
+        || state.is_some_and(|value| value != current.state)
+    {
+        return Err("OAuth loginId 不匹配".into());
     }
+    Ok(pending.take())
+}
+
+// Compare, remove and persist under the same lock as installation and callback handling.
+// The listener checks its own login every 100 ms. Sending /cancel by port could hit
+// a different login that has already rebound that port.
+fn remove_oauth_state(login_id: Option<&str>, state: Option<&str>) -> Result<bool, String> {
+    let mut guard = OAUTH_STATE.lock().unwrap();
+    if take_matching_login(&mut guard, login_id, state)?.is_none() {
+        return Ok(false);
+    }
+    persist_state_to_disk(None);
+    let lease = OAUTH_PROXY.lock().map_err(|_| "PROXY_OAUTH_UNAVAILABLE")?.take();
+    drop(guard);
+    drop(lease);
+    Ok(true)
+}
+
+fn clear_oauth_state_if_matches(expected_state: &str, expected_login_id: &str) {
+    let _ = remove_oauth_state(Some(expected_login_id), Some(expected_state));
 }
 
 fn clear_oauth_state_for_login_id(expected_login_id: &str) {
-    let should_clear = OAUTH_STATE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|state| state.login_id == expected_login_id);
-    if should_clear {
-        set_oauth_state(None);
-    }
+    let _ = remove_oauth_state(Some(expected_login_id), None);
+}
+
+#[test]
+fn stale_login_cleanup_preserves_new_callback() {
+    let mut pending: Option<OAuthState> = serde_json::from_value(serde_json::json!({
+        "login_id":"new", "auth_url":"url", "redirect_uri":"uri", "code_verifier":"test",
+        "state":"new_state", "port":1455, "expires_at":100, "code":"new_code"
+    })).unwrap();
+    assert!(take_matching_login(&mut pending, Some("old"), None).is_err());
+    assert!(take_matching_login(&mut pending, Some("new"), Some("old_state")).is_err());
+    let login = take_matching_login(&mut pending, Some("new"), None).unwrap().unwrap();
+    assert_eq!(login.code.as_deref(), Some("new_code"));
+    assert!(take_matching_login(&mut pending, None, None).unwrap().is_none());
 }
 
 pub async fn start_oauth_login(
@@ -1528,12 +1557,15 @@ pub async fn start_oauth_login(
                 {
                     return Err("PROXY_OAUTH_SESSION_ACTIVE".into());
                 }
-                ensure_callback_listener_for_state(&app_handle, state);
+                // Listener recovery may clean up an expired login under OAUTH_STATE.
+                let state = state.clone();
+                drop(oauth_state);
+                ensure_callback_listener_for_state(&app_handle, &state);
                 logger::log_info(&format!(
                     "Codex OAuth 复用进行中的登录会话: login_id={}, port={}, redirect_uri={}",
                     state.login_id, state.port, state.redirect_uri
                 ));
-                return Ok(to_start_response(state, proxy_use));
+                return Ok(to_start_response(&state, proxy_use));
             }
         }
     }
@@ -1576,8 +1608,7 @@ pub async fn start_oauth_login(
         proxy_required: prepared_proxy.is_some(),
     };
 
-    *OAUTH_PROXY.lock().map_err(|_| "PROXY_OAUTH_UNAVAILABLE")? = prepared_proxy;
-    set_oauth_state(Some(oauth_state));
+    install_oauth_state(oauth_state, prepared_proxy)?;
 
     tokio::spawn(start_callback_server(
         server,
@@ -2038,7 +2069,7 @@ pub async fn complete_oauth_login(login_id: &str) -> Result<CodexOAuthCompletion
         }),
     );
 
-    set_oauth_state(None);
+    clear_oauth_state_for_login_id(login_id);
 
     logger::log_info(&format!(
         "Codex OAuth 完成并清理状态: attempt_id={}, login_id={}, duration_ms={}",
@@ -2052,42 +2083,9 @@ pub async fn complete_oauth_login(login_id: &str) -> Result<CodexOAuthCompletion
     })
 }
 
-pub fn cancel_oauth_flow_for(login_id: Option<&str>) -> Result<(), String> {
+pub fn cancel_oauth_flow_for(login_id: Option<&str>) -> Result<bool, String> {
     hydrate_oauth_state_if_missing();
-    let port = {
-        let oauth_state = OAUTH_STATE.lock().unwrap();
-        let Some(current) = oauth_state.as_ref() else {
-            logger::log_info("Codex OAuth 取消请求已忽略：当前无活动流程");
-            return Ok(());
-        };
-        logger::log_info(&format!(
-            "Codex OAuth 收到取消请求: current_login_id={}, current_port={}",
-            current.login_id, current.port,
-        ));
-
-        if let Some(login_id) = login_id {
-            if current.login_id != login_id {
-                logger::log_warn(&format!(
-                    "Codex OAuth 取消失败，loginId 不匹配: requested={}, current={}",
-                    login_id, current.login_id
-                ));
-                return Err("OAuth loginId 不匹配".to_string());
-            }
-        }
-
-        let port = current.port;
-        port
-    };
-    set_oauth_state(None);
-
-    if port > 0 {
-        notify_cancel(port);
-    }
-    logger::log_info(&format!(
-        "Codex OAuth 流程已取消: login_id={}",
-        login_id.unwrap_or("<none>")
-    ));
-    Ok(())
+    remove_oauth_state(login_id, None)
 }
 
 pub fn submit_callback_url(login_id: &str, callback_url: &str) -> Result<(), String> {

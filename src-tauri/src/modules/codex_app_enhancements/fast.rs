@@ -41,7 +41,7 @@ const STATE_SCRIPT: &str = r#";(() => {
     : previous?.nativePatchMode === 'prediction-only'
       ? [false, false, next.apiKeyAuthVerified, false, true].map(Number).join('') : features;
   const active = previous?.nativePatchState === 'active'
-    && ['full', 'live-quota', 'fast-only', 'prediction-only', 'rspack'].includes(previous.nativePatchMode)
+    && ['full', 'live-quota', 'fast-only', 'prediction-only', 'rspack', 'rspack-predictions'].includes(previous.nativePatchMode)
     && (previous.nativePatchMode !== 'fast-only' || next.nativeFast === true
       && previous.nativeQuotaPatchState === 'unsupported')
     && (previous.nativePatchMode !== 'prediction-only' || next.nativePredictions === true && next.nativeFast !== true
@@ -83,7 +83,8 @@ const RUNTIME_PROBE_SCRIPT: &str = r#"(() => {
     installed: ready && s?.owner === __COCKPIT_WORKER_OWNER__,
     rspack: [...(document.scripts || [])].some(script => /^app:\/\/-\/assets\/\d+\.[a-f0-9]+\.js$/.test(script.src)),
     preloading: ready && s?.nativePatchState === 'preloading'
-      && typeof window.__cockpitNativeFastComplete === 'function'
+      && (typeof window.__cockpitNativeFastComplete === 'function'
+        || s?.nativePatchMode === 'rspack-predictions')
       && Object.keys(expected).every(key => s[key] === expected[key]),
   };
 })()"#;
@@ -1072,18 +1073,19 @@ async fn maintain_live_speed(registration: &mut Registration, context: ContextKe
         Ok(service_tier_live::Attach::Armed) => {
             registration.live_speed_attempt.done = true;
             registration.live_speed_armed = true;
+            registration.report("speed", "speed-hooks-armed").await;
         }
         Err(error) => {
-            let retryable = matches!(
-                error.as_str(),
-                "context-changed" | "speed-requirements-unavailable"
-            );
-            registration.live_speed_attempt.failed(retryable);
             let reason = if error.starts_with("native enhancement ") {
                 command_reason(&error)
             } else {
                 error
             };
+            registration.live_speed_attempt.failed(matches!(
+                reason.as_str(),
+                "context-changed" | "speed-requirements-unavailable" | "speed-modules-pending"
+                    | "evaluation-timeout"
+            ));
             registration.report("speed", &reason).await;
         }
     }

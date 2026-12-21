@@ -146,7 +146,7 @@ export function AccountNoteDialog({
                   type="email"
                   value={activeAccountNoteEmail}
                   onChange={(event) => onEmailChange(event.target.value)}
-                  placeholder={t('codex.pendingAuth.emailPlaceholder', '输入账号邮箱')}
+                  placeholder={t('accounts.oauth.pendingEmailPlaceholder', '输入 Google 账号邮箱')}
                   disabled={savingAccountNote}
                 />
               ) : (
@@ -269,7 +269,7 @@ export function AccountNoteDialog({
                 <button
                   type="button"
                   className="codex-account-note-icon-btn"
-                  onClick={() => void copyAccountNoteValue('otp', accountNoteOtpToken)}
+                  onClick={() => void copyAccountNoteValue('otp', getMfaOtpToken(activeAccountNoteForm.twoFactorSecret))}
                   aria-label={t('common.copy', '复制')}
                 >
                   {accountNoteCopiedKey === 'otp' ? <Check size={14} /> : <Copy size={14} />}

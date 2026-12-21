@@ -20,6 +20,7 @@ import {
   buildAntigravityAccountPresentation,
   buildQuotaPreviewLines,
 } from '../presentation/platformAccountPresentation';
+import { scheduleNextAntigravityQuotaReset } from '../utils/antigravityQuotaReset';
 import {
   createAntigravityAccountComparator,
   DEFAULT_ANTIGRAVITY_SORT_BY,
@@ -51,6 +52,12 @@ export function InstancesPage({ onNavigate }: InstancesPageProps) {
   const { accounts, currentAccountsByTarget, fetchAccounts, fetchCurrentAccount } = useAccountStore();
   const currentAccount = currentAccountsByTarget[runtimeTarget] ?? null;
   const [displayGroups, setDisplayGroups] = useState<DisplayGroup[]>([]);
+  const [agQuotaResetTick, setAgQuotaResetTick] = useState(0);
+
+  useEffect(
+    () => scheduleNextAntigravityQuotaReset(accounts, () => setAgQuotaResetTick((tick) => tick + 1)),
+    [accounts, agQuotaResetTick],
+  );
 
   const [rememberedSortBy] = useAccountsOverviewFilterState(
     ANTIGRAVITY_FILTER_PERSISTENCE_SCOPE, ANTIGRAVITY_FILTER_FIELD_SORT_BY,
@@ -78,20 +85,15 @@ export function InstancesPage({ onNavigate }: InstancesPageProps) {
     [order],
   );
 
-  const accountSortComparator = useMemo(
-    () =>
-      createAntigravityAccountComparator({
-        sortBy,
-        sortDirection,
-        displayGroups,
-        currentAccountId: currentAccount?.id ?? null,
-        customSortOrderIndex,
-      }),
-    [currentAccount?.id, customSortOrderIndex, displayGroups, sortBy, sortDirection],
-  );
   const sortedAccountsForSelect = useMemo(
-    () => [...accounts].sort(accountSortComparator),
-    [accountSortComparator, accounts],
+    () => [...accounts].sort(createAntigravityAccountComparator({
+      sortBy,
+      sortDirection,
+      displayGroups,
+      currentAccountId: currentAccount?.id ?? null,
+      customSortOrderIndex,
+    })),
+    [accounts, agQuotaResetTick, currentAccount?.id, customSortOrderIndex, displayGroups, sortBy, sortDirection],
   );
 
   useEffect(() => {

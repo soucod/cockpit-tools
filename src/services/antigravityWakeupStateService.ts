@@ -4,7 +4,7 @@ import i18n from '../i18n';
 import { DEFAULT_ANTIGRAVITY_WAKEUP_MODEL_ID } from '../utils/antigravityModels';
 
 export type RepeatMode = 'daily' | 'weekly' | 'interval';
-export type WakeupTransportMode = 'language_server' | 'clientless' | 'acp';
+export type WakeupTransportMode = 'acp';
 
 export function getDefaultWakeupTransportMode(): Promise<WakeupTransportMode> {
   return invoke<WakeupTransportMode>('wakeup_get_default_transport_mode');
@@ -23,6 +23,7 @@ export interface ScheduleConfig {
   crontab?: string;
   wakeOnReset?: boolean;
   weeklyResetOnly?: boolean;
+  quotaResetCooldownMinutes?: number;
   customPrompt?: string;
   maxOutputTokens?: number;
   transportMode?: WakeupTransportMode;

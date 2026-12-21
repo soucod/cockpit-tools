@@ -1,6 +1,8 @@
 pub mod account;
 pub(crate) mod cli_launch_path;
+pub(crate) mod desktop_cli;
 pub mod announcement;
+pub mod antigravity_cli_install;
 pub mod antigravity_legacy_instance;
 pub mod antigravity_proxy;
 pub mod platform_account_proxy;
@@ -41,11 +43,15 @@ pub mod grok_instance;
 pub mod group;
 pub mod import;
 pub mod instance;
+pub mod jetbrains;
 pub mod instance_storage_cleanup;
 pub mod kiro;
 pub mod kiro_instance;
+#[cfg(target_os = "linux")]
+mod linux_terminal;
 pub mod logs;
 pub mod oauth;
+pub mod orca;
 pub mod provider_current;
 pub mod qoder;
 pub mod qoder_cn;
@@ -78,3 +84,5 @@ pub mod codex_capability_fallback;
 pub mod codex_multi_agent;
 
 pub mod codex_proxy_country;
+
+pub mod client_extensions;

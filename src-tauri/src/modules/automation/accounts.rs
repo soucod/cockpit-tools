@@ -53,6 +53,19 @@ project!(
     self.plan_type.clone()
 );
 project!(
+    models::t3code::T3CodeAccount,
+    |self| Some(self.email.clone()),
+    self.display_name.clone(),
+    self.plan_type.clone()
+);
+#[cfg(target_os = "macos")]
+project!(
+    models::gemini_desktop::GeminiDesktopAccount,
+    |self| self.email.clone(),
+    self.display_name.clone(),
+    self.plan_tier.clone()
+);
+project!(
     models::claude::ClaudeAccount,
     |self| Some(self.email.clone()),
     self.organization_name.clone(),
@@ -141,17 +154,16 @@ pub(super) async fn list(platform: Platform) -> Result<Vec<AccountSummary>, Fail
     use Platform::*;
     let list = match platform {
         Antigravity | AntigravityIde => commands::account::list_accounts().await.map(summaries),
+        #[cfg(target_os = "macos")]
+        GeminiDesktop => commands::gemini_desktop_accounts::list_gemini_desktop_accounts()
+            .await.map(summaries),
+        T3Code => commands::t3code::list_t3code_accounts().await.map(summaries),
         Codex => commands::codex::list_codex_accounts().await.map(summaries),
         Claude => commands::claude::list_claude_accounts()
             .await
             .map(summaries),
-        Zed => return blocking(|| commands::zed::list_zed_accounts().map(summaries)).await,
-        Copilot => {
-            return blocking(|| {
-                commands::github_copilot::list_github_copilot_accounts().map(summaries)
-            })
-            .await
-        }
+        Zed => commands::zed::list_zed_accounts().await.map(summaries),
+        Copilot => commands::github_copilot::list_github_copilot_accounts().await.map(summaries),
         Windsurf => commands::windsurf::list_windsurf_accounts()
             .await
             .map(summaries),
@@ -160,12 +172,10 @@ pub(super) async fn list(platform: Platform) -> Result<Vec<AccountSummary>, Fail
             .await
             .map(summaries),
         Grok => commands::grok::list_grok_accounts().await.map(summaries),
-        Codebuddy => {
-            return blocking(|| commands::codebuddy::list_codebuddy_accounts().map(summaries)).await
-        }
+        Codebuddy => commands::codebuddy::list_codebuddy_accounts().await.map(summaries),
         CodebuddyCn => {
-            let mut accounts: Vec<AccountSummary> = blocking(|| {
-                let accounts = commands::codebuddy_cn::list_codebuddy_cn_accounts()?;
+            let accounts = commands::codebuddy_cn::list_codebuddy_cn_accounts().await.map_err(Failure::host)?;
+            let mut accounts: Vec<AccountSummary> = blocking(move || {
                 let now = chrono::Utc::now().timestamp_millis();
                 Ok(accounts
                     .iter()
@@ -190,11 +200,9 @@ pub(super) async fn list(platform: Platform) -> Result<Vec<AccountSummary>, Fail
             }
             return Ok(accounts);
         }
-        Qoder => return blocking(|| commands::qoder::list_qoder_accounts().map(summaries)).await,
-        QoderCn => {
-            return blocking(|| commands::qoder_cn::list_qoder_cn_accounts().map(summaries)).await
-        }
-        Zcode => return blocking(|| commands::zcode::list_zcode_accounts().map(summaries)).await,
+        Qoder => commands::qoder::list_qoder_accounts().await.map(summaries),
+        QoderCn => commands::qoder_cn::list_qoder_cn_accounts().await.map(summaries),
+        Zcode => commands::zcode::list_zcode_accounts().await.map(summaries),
         Trae | TraeSolo | TraeCn | TraeSoloCn => {
             let kind = trae_kind(platform)?;
             commands::trae::list_trae_accounts().await.map(|accounts| {
@@ -207,16 +215,11 @@ pub(super) async fn list(platform: Platform) -> Result<Vec<AccountSummary>, Fail
                     .collect()
             })
         }
-        Workbuddy => {
-            return blocking(|| commands::workbuddy::list_workbuddy_accounts().map(summaries)).await
-        }
+        Workbuddy => commands::workbuddy::list_workbuddy_accounts().await.map(summaries),
         WorkbuddyAi => commands::workbuddy_ai::list_workbuddy_ai_accounts()
             .await
             .map(summaries),
-        Minimax => {
-            return blocking(|| commands::minimax_code::list_minimax_code_accounts().map(summaries))
-                .await
-        }
+        Minimax => commands::minimax_code::list_minimax_code_accounts().await.map(summaries),
     };
     list.map_err(Failure::host)
 }
@@ -237,8 +240,17 @@ pub(super) async fn lookup<R: Send + 'static>(
     project: impl FnOnce(StoredAccount) -> R + Send + 'static,
 ) -> Result<R, Failure> {
     use Platform::*;
+    #[cfg(target_os = "macos")]
+    if platform == GeminiDesktop {
+        return modules::gemini_desktop_account::blocking(move |store| {
+            store.summary(&id).map(|account| project(StoredAccount::GeminiDesktop(account)))
+        }).await.map_err(Failure::host);
+    }
     blocking(move || {
         let account = match platform {
+            #[cfg(target_os = "macos")]
+            GeminiDesktop => unreachable!("Gemini Desktop uses the account store above"),
+            T3Code => project_loaded(modules::t3code_account::load_account(&id), StoredAccount::T3Code)?,
             Antigravity | AntigravityIde => {
                 StoredAccount::Antigravity(modules::account::load_account(&id)?)
             }
@@ -321,6 +333,9 @@ pub(super) async fn lookup<R: Send + 'static>(
 
 pub(super) enum StoredAccount {
     Antigravity(models::Account),
+    #[cfg(target_os = "macos")]
+    GeminiDesktop(models::gemini_desktop::GeminiDesktopAccount),
+    T3Code(models::t3code::T3CodeAccount),
     Codex(models::codex::CodexAccount),
     Claude(models::claude::ClaudeAccount),
     Zed(models::zed::ZedAccount),

@@ -25,6 +25,7 @@ pub(super) const MAX_CAPTURED_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) struct Candidate {
     request: reqwest::Request,
+    reasoning: super::diagnostics::ReasoningSnapshot,
     route: Route,
     captured: tokio::time::Instant,
     context: super::multi_agent_compat::Context,
@@ -115,6 +116,7 @@ impl Candidate {
         prepared: &Prepared,
         effective: &Value,
         request: &reqwest::Request,
+        reasoning: super::diagnostics::ReasoningSnapshot,
     ) -> Option<Box<Self>> {
         if !post_publish_eligible(prepared, effective) {
             return None;
@@ -129,6 +131,7 @@ impl Candidate {
         route.permit = None;
         Some(Box::new(Self {
             request,
+            reasoning,
             route,
             captured: tokio::time::Instant::now(),
             context: prepared.multi_agent_context.clone(),
@@ -211,6 +214,18 @@ impl Candidate {
                     ));
                 }
                 tracker.check_quota_before_send()?;
+                let mut open_deadline = total.cap(prepared.execution.prepare_deadline());
+                let slot = if let Some(upload) = tracker.large_upload.as_mut() {
+                    let (slot, waited) = upload.reserve_send(&state.large_uploads, state.stop.clone(), total).await?;
+                    if !waited.is_zero() {
+                        open_deadline = total.cap(open_deadline + waited);
+                        recovery.check()?;
+                        tracker.check_quota_before_send().map_err(|err| err.with_upstream_not_sent(false))?;
+                    }
+                    Some(slot)
+                } else {
+                    None
+                };
                 let mut request = self.request.try_clone().expect("captured reusable request");
                 if let Some(timeout) = request.timeout().copied() {
                     let remaining = timeout.saturating_sub(self.captured.elapsed());
@@ -220,26 +235,30 @@ impl Candidate {
                     *request.timeout_mut() = Some(remaining);
                 }
                 let opening = super::request_upload::Opening::new(
-                    total.cap(prepared.execution.prepare_deadline()),
+                    open_deadline,
                     total,
                     policy.open_timeout,
                 );
-                let progress = super::request_upload::Opening::eligible(&request, true);
+                let progress = super::request_upload::Opening::eligible(&request);
                 let body_len = request
                     .body()
                     .and_then(reqwest::Body::as_bytes)
                     .map_or(0, <[u8]>::len);
                 tracker.begin_attempt("http");
+                tracker.upstream_reasoning(self.reasoning);
                 tracker.upstream_request_bytes(body_len);
                 tracker.upstream_headers(request.headers());
                 tracker.quota_request_started();
                 let keep_candidate = generation + 1 < MAX_REOPENS;
-                let request = opening.track(request, true);
+                let request = opening.track(request);
                 let request = if keep_candidate { request } else { single_dispatch(request) };
-                let response = opening
+                let result = opening
                     .run_if(progress, prepared.route.client.execute(request))
-                    .await
-                    .map_err(|_| {
+                    .await;
+                if let Some(slot) = slot {
+                    slot.finish(matches!(&result, Ok(Ok(r)) if r.status().is_success()), !matches!(&result, Ok(Ok(_))));
+                }
+                let response = result.map_err(|_| {
                         if tokio::time::Instant::now() >= total {
                             super::retry::total_timeout()
                         } else {
@@ -256,6 +275,9 @@ impl Candidate {
                             tracker.max_request_bytes(),
                         )
                     })?;
+                if response.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+                    return Err(super::connection_error::payload_too_large(body_len as u64));
+                }
                 let response = super::http_compression::decode_response(response)?;
                 tracker.upstream_http_version(response.version());
                 tracker.upstream_response_headers(response.headers());
@@ -353,6 +375,10 @@ impl Fence {
 
     pub(super) fn discard(&mut self) {
         self.candidate = None;
+    }
+
+    pub(super) fn has_candidate(&self) -> bool {
+        self.candidate.is_some()
     }
 
     pub(super) fn take(

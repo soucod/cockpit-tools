@@ -1,19 +1,20 @@
+import { guideUsed } from '../components/account-guide/model';
 import { useEffect, useMemo, useState } from 'react';
-import { Crosshair } from 'lucide-react';
+import { CheckCircle2, Crosshair, X } from 'lucide-react';
 import { PlatformOverviewTabsHeader, PlatformOverviewTab } from '../components/platform/PlatformOverviewTabsHeader';
 import { CodebuddyCnInstancesContent } from './CodebuddyCnInstancesPage';
 import { useCodebuddyCnAccountStore } from '../stores/useCodebuddyCnAccountStore';
 import * as codebuddyCnService from '../services/codebuddyCnService';
+import * as jetbrainsService from '../services/jetbrainsService';
 import {
   CodebuddyAccount,
   type CodebuddyOfficialQuotaResource,
   getCodebuddyAccountDisplayEmail,
   getCodebuddyOfficialQuotaModel,
-  getCodebuddyPlanBadge,
-  getCodebuddyTierBadgeClass,
-  getCodebuddyUsage,
   getCodebuddyQuotaCategoryGroups,
 } from '../types/codebuddy';
+import { getCodebuddySuitePlanBadge } from '../presentation/codebuddyPlanBadge';
+import { getUsage as getCodebuddyUsage } from '../utils/codebuddy-suite/quota-model';
 import { useProviderAccountsPage } from '../hooks/useProviderAccountsPage';
 import { useWorkbuddyProbeAutoRecheck } from '../hooks/useWorkbuddyProbeAutoRecheck';
 import { CodebuddySuiteAccountsSharedView, type CodebuddySuiteAccountsPlatformConfig } from '../components/codebuddy-suite/CodebuddySuiteAccountsSharedView';
@@ -21,12 +22,19 @@ import { CodebuddyQuotaCreditsSummary } from '../components/codebuddy-suite/Code
 import { CodebuddyLaunchDialog } from '../components/codebuddy/CodebuddyLaunchDialog';
 import { CodebuddySessionManager } from '../components/codebuddy/CodebuddySessionManager';
 import { emitCurrentAccountChanged } from '../utils/accountSyncEvents';
+import { formatInjectNotice } from '../utils/codebuddyInjectNotice';
 import { compareCurrentAccountFirst } from '../utils/currentAccountSort';
 import { WorkbuddyModelProbeModal } from '../components/workbuddy/WorkbuddyModelProbeModal';
 import { WorkbuddyProbeNotice } from '../components/workbuddy/WorkbuddyProbeNotice';
 import { subscribeWorkbuddyProbeStatus } from '../utils/workbuddyProbeStatus';
 
 const CB_FLOW_NOTICE_COLLAPSED_KEY = 'agtools.codebuddycn.flow_notice_collapsed';
+
+const codebuddyCnWxideOauthService = {
+  startLogin: codebuddyCnService.startCodebuddyCnWxideOAuthLogin,
+  completeLogin: codebuddyCnService.completeCodebuddyCnWxideOAuthLogin,
+  cancelLogin: codebuddyCnService.cancelCodebuddyCnWxideOAuthLogin,
+};
 
 function compareQuotaItems(a: CodebuddyOfficialQuotaResource, b: CodebuddyOfficialQuotaResource): number {
   const aAvailable = !!a.unlimited || a.remain > 0;
@@ -74,6 +82,7 @@ const codebuddyCnPlatformConfig: CodebuddySuiteAccountsPlatformConfig<CodebuddyA
   oauthUrlInputPlaceholderDefault: '可手动输入授权地址',
   oauthWaitingKey: 'codebuddy.oauthWaiting',
   oauthWaitingDefault: '等待授权完成...',
+  showDevtoolsOauth: true,
   tokenDescKey: 'codebuddyCn.tokenDesc',
   tokenDescDefault: '粘贴 CodeBuddy CN 的 access token：',
   importLocalDescKey: 'codebuddyCn.import.localDesc',
@@ -88,9 +97,9 @@ const codebuddyCnPlatformConfig: CodebuddySuiteAccountsPlatformConfig<CodebuddyA
     failedMessage: (t, error) => t('codebuddyCn.syncFailed', '同步失败: {{error}}', { error }),
   },
   getDisplayEmail: (account) => getCodebuddyAccountDisplayEmail(account),
-  getPlanBadge: (account) => getCodebuddyPlanBadge(account),
-  getPlanBadgeClass: getCodebuddyTierBadgeClass,
-  getUsage: (account) => getCodebuddyUsage(account),
+  getPlanBadge: (account) => getCodebuddySuitePlanBadge('codebuddy_cn', account),
+  getUsage: getCodebuddyUsage,
+  isAuthExpired: (account) => account.status === 'expired',
   getQuotaGroups: (account, t) => getCodebuddyQuotaCategoryGroups(account, t).map((group) => ({
     ...group,
     items: [...group.items].sort(compareQuotaItems),
@@ -106,11 +115,57 @@ const codebuddyCnPlatformConfig: CodebuddySuiteAccountsPlatformConfig<CodebuddyA
 
 export function CodebuddyCnAccountsPage() {
   const [activeTab, setActiveTab] = useState<PlatformOverviewTab>('overview');
-  const [probeOpen, setProbeOpen] = useState(false);
   const [probeAccountId, setProbeAccountId] = useState<string | null>(null);
+  const [probeOpen, setProbeOpen] = useState(false);
   const [probeVersion, setProbeVersion] = useState(0);
   const [launchAccountId, setLaunchAccountId] = useState<string | null>(null);
+  // 注入结果用内联提示（与页面其他 role="status" 提示同一视觉语言），不用全局浮层。
+  const [injectNotice, setInjectNotice] = useState<string | null>(null);
+
   const store = useCodebuddyCnAccountStore();
+
+  // JetBrains 注入：检测到已装插件的 IDE 才显示注入入口。
+  const [hasJetBrainsTarget, setHasJetBrainsTarget] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    jetbrainsService
+      .jetbrainsListTargets()
+      .then((targets) => {
+        if (!cancelled) setHasJetBrainsTarget(targets.some((t) => t.pluginInstalled));
+      })
+      .catch(() => {
+        if (!cancelled) setHasJetBrainsTarget(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // 注入到 JetBrains IDE。不关闭 IDE：写盘后提示用户重启 IDE 生效，避免打断工作。
+  async function handleInjectToJetBrains(accountId: string): Promise<string> {
+    const outcome = await jetbrainsService.injectCodebuddyCnToJetBrains(accountId);
+    const notice = formatInjectNotice(outcome, page.t);
+    setInjectNotice(notice);
+    return notice;
+  }
+
+  // 注入到 VS Code CodeBuddy 插件（与 CN 桌面 IDE 启动流分离）。
+  // 不关闭 VS Code：写盘后由提示引导用户完全退出再启动（Reload Window 实测无效）。
+  async function handleInjectToVSCodeExt(accountId: string): Promise<string> {
+    const outcome = await codebuddyCnService.injectCodebuddyCnToVSCodeExt(accountId);
+    const notice = formatInjectNotice(outcome, page.t);
+    setInjectNotice(notice);
+    return notice;
+  }
+
+  // 注入到 CodeBuddy CLI（cbc）：写全局登录态文件，本机所有 cbc 进程共用。
+  async function handleInjectToCli(accountId: string): Promise<string> {
+    const outcome = await codebuddyCnService.injectCodebuddyCnToCli(accountId);
+    const notice = formatInjectNotice(outcome, page.t);
+    setInjectNotice(notice);
+    return notice;
+  }
 
   // 探测结果变化时刷新卡片上的受限标识
   useEffect(() => subscribeWorkbuddyProbeStatus(() => setProbeVersion((v) => v + 1)), []);
@@ -142,6 +197,7 @@ export function CodebuddyCnAccountsPage() {
       completeLogin: codebuddyCnService.completeCodebuddyCnOAuthLogin,
       cancelLogin: codebuddyCnService.cancelCodebuddyCnOAuthLogin,
     },
+    secondaryOauth: codebuddyCnWxideOauthService,
     dataService: {
       importFromJson: codebuddyCnService.importCodebuddyCnFromJson,
       importFromLocal: codebuddyCnService.importCodebuddyCnFromLocal,
@@ -150,10 +206,13 @@ export function CodebuddyCnAccountsPage() {
       injectToVSCode: codebuddyCnService.injectCodebuddyCnToVSCode,
     },
     getDisplayEmail: (account) => getCodebuddyAccountDisplayEmail(account),
+    isAccountAuthExpired: (accountId) => useCodebuddyCnAccountStore.getState().accounts.some(
+      (account) => account.id === accountId && account.status === 'expired',
+    ),
   });
 
   const launchAccount = store.accounts.find((account) => account.id === launchAccountId);
-  const launchPlan = launchAccount ? getCodebuddyPlanBadge(launchAccount) : '';
+  const launchPlan = launchAccount && getCodebuddySuitePlanBadge('codebuddy_cn', launchAccount);
 
   async function launchDesktop(accountId: string) {
     try {
@@ -193,15 +252,15 @@ export function CodebuddyCnAccountsPage() {
           <CodebuddyQuotaCreditsSummary groups={groups} />
         ) : null;
       },
+      onBatchProbe: () => { setProbeAccountId(null); setProbeOpen(true); },
       renderCardActionExtra: (account) => (
         <button
           type="button"
           className="card-action-btn"
-          onClick={() => {
-            setProbeAccountId(account.id);
-            setProbeOpen(true);
-          }}
-          title={page.t('workbuddy.modelProbe.title', '探测模型')}
+          onClick={() => { setProbeOpen(false); setProbeAccountId(account.id); }}
+          title={page.t('workbuddy.modelProbe.title')}
+          aria-label={page.t('workbuddy.modelProbe.title')}
+          aria-haspopup="dialog"
         >
           <Crosshair size={14} />
         </button>
@@ -213,25 +272,26 @@ export function CodebuddyCnAccountsPage() {
 
   return (
     <div className={`ghcp-accounts-page ${codebuddyCnPlatformConfig.pageClassName}`}>
-      <div className="page-toolbar workbuddy-probe-toolbar">
-        <button
-          type="button"
-          className="btn btn-secondary btn-sm"
-          onClick={() => {
-            setProbeAccountId(null);
-            setProbeOpen(true);
-          }}
-        >
-          <Crosshair size={14} aria-hidden="true" />
-          {page.t('workbuddy.modelProbe.open', '批量探测模型')}
-        </button>
-      </div>
       <PlatformOverviewTabsHeader
         platform="codebuddy_cn"
         active={activeTab}
         onTabChange={setActiveTab}
         tabs={['overview', 'sessions', 'instances']}
       />
+      {injectNotice && (
+        <div className="inject-result-notice" role="status">
+          <CheckCircle2 size={14} aria-hidden="true" />
+          <span className="inject-result-notice-text">{injectNotice}</span>
+          <button
+            type="button"
+            className="inject-result-notice-close"
+            aria-label={page.t('common.close', '关闭')}
+            onClick={() => setInjectNotice(null)}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
       {activeTab === 'instances' ? (
         <CodebuddyCnInstancesContent accountsForSelect={accountsForInstances} />
       ) : activeTab === 'sessions' ? (
@@ -245,24 +305,33 @@ export function CodebuddyCnAccountsPage() {
           onLaunchAccount={(account) => setLaunchAccountId(account.id)}
           onRefreshAccounts={() => { store.fetchAccounts(); }}
         />
+
       )}
-      {probeOpen && (
+      {(probeOpen || probeAccountId) && (
         <WorkbuddyModelProbeModal
           platform="codebuddy_cn"
           accounts={store.accounts}
-          currentAccountId={probeAccountId ?? store.currentAccountId}
-          onClose={() => setProbeOpen(false)}
+          currentAccountId={store.currentAccountId}
+          selectedAccountIds={Array.from(page.selected)}
+          lockedAccountId={probeAccountId}
+          onClose={() => { setProbeOpen(false); setProbeAccountId(null); }}
         />
       )}
-      {launchAccount && (
+      {launchAccount && launchPlan && (
         <CodebuddyLaunchDialog
           key={launchAccount.id}
           account={{ region: 'china', accountId: launchAccount.id }}
           accountLabel={page.maskAccountText(getCodebuddyAccountDisplayEmail(launchAccount))}
-          plan={launchPlan}
-          planClass={getCodebuddyTierBadgeClass(launchPlan)}
+          plan={launchPlan.label}
+          planClass={launchPlan.className}
           onLaunchDesktop={() => launchDesktop(launchAccount.id)}
-          onClose={() => setLaunchAccountId(null)}
+          onInjectVscodeExt={() => handleInjectToVSCodeExt(launchAccount.id)}
+          onInjectJetBrains={hasJetBrainsTarget ? () => handleInjectToJetBrains(launchAccount.id) : undefined}
+          onInjectCli={() => handleInjectToCli(launchAccount.id)}
+          onClose={(launched) => {
+            if (launched) guideUsed('codebuddy_cn', launchAccount.id);
+            setLaunchAccountId(null);
+          }}
         />
       )}
     </div>

@@ -1,6 +1,7 @@
+import { AccountGuide, EmptyGuide } from '../components/account-guide/AccountGuide';
+import { CodexAcpPoolQuota } from "../components/codex/CodexAcpPoolQuota";
 import { AccountOverviewToolbar } from '../components/AccountOverviewToolbar';
 import { ResponsiveDisclosure } from '../components/ResponsiveDisclosure';
-import { requestCodexOfficialAuthorizationManagement } from "../utils/codexAccountServiceNavigation";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { CodexResetHistory } from '../components/codex/CodexResetHistory';
 import { CodexResetCreditPicker, CodexResetCreditTarget } from '../components/codex/CodexResetCreditPicker';
@@ -17,6 +18,7 @@ import { ExportJsonModal } from "../components/ExportJsonModal";
 import { ModalErrorMessage, useModalErrorState } from "../components/ModalErrorMessage";
 import { PaginationControls } from "../components/PaginationControls";
 import { PlatformGroupTabs } from "../components/PlatformGroupTabs";
+import { reorderCodexGroups } from "../services/codexAccountGroupService";
 import { AccountGroupModal, AddToGroupModal } from "../components/AccountGroupModal";
 import { CodexGroupAccountPickerModal } from "../components/CodexGroupAccountPickerModal";
 import { CodexLocalAccessModal } from "../components/CodexLocalAccessModal";
@@ -34,7 +36,7 @@ import type { CodexAccountsViewProps } from "./CodexAccountsView";
 import { CodexAddAccountDialog } from "./CodexAddAccountDialog";
 import { useCodexPelicanStore } from "../stores/useCodexPelicanStore";
 import { AccountRecycleJob } from "../components/AccountRecycleJob";
-import { AccountRecycleBinModal } from "../components/AccountRecycleBinModal";
+import { AccountRecycleBinButton, AccountRecycleBinModal } from "../components/AccountRecycleBinModal";
 import { emitAccountsChanged } from "../utils/accountSyncEvents";
 import { PELICAN_GROUPS_CHANGED } from "../components/codex/pelican/PelicanResults";
 import { filterCodexSavedProviders } from "./codexAccountsControllerModel";
@@ -83,14 +85,12 @@ export function CodexAccountsOverviewPanel(
     canSelectAllFilteredAccounts,
     clearAllOverviewFilters,
     clearFilterTypes,
-    clearGroupFilter,
     clearTagFilter,
     closeAccountNoteModal,
     closeQuickSwitchModal,
     closeResetCreditConfirmModal,
     codexAccountSortOptions,
     codexGroups,
-    codexOverviewGroupFilterOptions,
     confirmCodexDelete,
     confirmDeleteGroup,
     confirmDeleteTag,
@@ -208,6 +208,10 @@ export function CodexAccountsOverviewPanel(
     localAccessHealthActionBusy,
     localAccessHideSubmitting,
     localAccessModalMode,
+    localAccessMemberAccounts,
+    localAccessHealthAccounts,
+    localAccessUnconfirmedAccountIds,
+    localAccessMemberView,
     localAccessModalSelectedIds,
     localAccessPortKilling,
     localAccessQuotaPoolLabels,
@@ -326,7 +330,6 @@ export function CodexAccountsOverviewPanel(
     tierCounts,
     tierFilterOptions,
     toggleFilterTypeValue,
-    toggleGroupFilterValue,
     togglePrivacyMode,
     toggleTagFilterValue,
     updateActiveAccountNoteForm,
@@ -389,11 +392,7 @@ export function CodexAccountsOverviewPanel(
   const resetCreditDialogRef = useRef<HTMLDivElement>(null);
   useModalFocusTrap(resetCreditDialogRef, Boolean(resetCreditConfirmAccount));
   const [recycleBinOpen, setRecycleBinOpen] = useState(false);
-  const recycleBinButton = (
-    <button type="button" className="btn btn-secondary account-overview-recycle" title={t("common.recycleBin.title")} aria-label={t("common.recycleBin.title")} onClick={() => setRecycleBinOpen(true)}>
-      <Trash2 size={14} /><span>{t("common.recycleBin.title")}</span>
-    </button>
-  );
+  const recycleBinButton = <AccountRecycleBinButton onOpen={() => setRecycleBinOpen(true)} />;
   useEffect(() => {
     const reload = () => { void reloadCodexGroups(); };
     window.addEventListener(PELICAN_GROUPS_CHANGED, reload);
@@ -603,13 +602,16 @@ export function CodexAccountsOverviewPanel(
               </ResponsiveDisclosure>
             </div>
             <div className="toolbar-right">
-              <button
+              <button data-guide-add
                 className="btn btn-primary icon-only"
                 onClick={() => openCodexAddModal("tempLogin")}
                 title={t("common.shared.addAccount", "添加账号")}
               >
                 <Plus size={14} />
               </button>
+              <AccountGuide platform="codex" active={props.active} ready={page.guideReady}
+                accounts={accounts} currentId={overviewCurrentAccountId} items={props.filteredAccounts} pagination={pagination}
+                open={props.showAddModal || props.batchImportOpen} close={props.closeCodexAddModal} busy={props.importing || props.addStatus === 'loading'} />
               <button
                 className="btn btn-secondary icon-only"
                 onClick={() => { void planOverview.reload(); handleRefreshAll(); }}
@@ -745,6 +747,10 @@ export function CodexAccountsOverviewPanel(
                     }
                   }}
                   onOpenManage={() => setShowCodexGroupModal(true)}
+                  onReorderGroups={async (orderedGroupIds) => {
+                    await reorderCodexGroups(orderedGroupIds);
+                    await reloadCodexGroups();
+                  }}
                 />
               </div>
 
@@ -844,6 +850,7 @@ export function CodexAccountsOverviewPanel(
                   <Plus size={16} />
                   {t("common.shared.addAccount", "添加账号")}
                 </button>
+                <EmptyGuide platform="codex" />
                 {recycleBinButton}
                 <button
                   className="btn btn-secondary"
@@ -1670,12 +1677,15 @@ export function CodexAccountsOverviewPanel(
                   </button>
                 </div>
                 <div className="modal-body">
-                  {localAccessQuotaPoolSummary.visiblePlans.length === 0 ? (
+                  {localAccessQuotaPoolSummary.visiblePlans.length === 0 && !localAccessQuotaPoolSummary.platforms.length ? (
                     <div className="codex-local-access-stats-empty">
                       {t("codex.localAccess.quotaPool.empty", "暂无额度统计")}
                     </div>
                   ) : (
                     <div className="codex-local-access-stats-list">
+                      {localAccessQuotaPoolSummary.platforms.map(pool => (
+                        <CodexAcpPoolQuota key={pool.platform} pool={pool} />
+                      ))}
                       {localAccessQuotaPoolSummary.visiblePlans.map((item) => (
                         <div
                           key={item.key}
@@ -1947,9 +1957,23 @@ export function CodexAccountsOverviewPanel(
                     </strong>
                   </div>
                   {resetCreditConfirmLoading ? (
-                    <div className="codex-reset-credit-confirm-empty" role="status">
-                      <RefreshCw size={14} className="loading-spinner" />
-                      <span>{t("common.loading", "加载中...")}</span>
+                    <div
+                      className="codex-reset-credit-loading-section"
+                      role="status"
+                      aria-live="polite"
+                    >
+                      <div className="codex-reset-credit-loading-label">
+                        {t("codex.quota.resetCreditChooseCard")}
+                      </div>
+                      <div className="codex-reset-credit-loading-card">
+                        <span className="codex-reset-credit-loading-icon" aria-hidden="true">
+                          <RefreshCw size={14} className="loading-spinner" />
+                        </span>
+                        <div className="codex-reset-credit-loading-copy">
+                          <strong>{t("common.loading", "加载中...")}</strong>
+                          <span className="codex-reset-credit-skeleton-bar is-wide" aria-hidden="true" />
+                        </div>
+                      </div>
                     </div>
                   ) : resetCreditConfirmSnapshot ? (
                     <CodexResetCreditPicker
@@ -1970,41 +1994,56 @@ export function CodexAccountsOverviewPanel(
                     position="bottom"
                   />
                   <CodexResetHistory key={resetCreditConfirmAccount.id} accountId={resetCreditConfirmAccount.id}>
-                    {resetCreditConfirmSnapshot?.snapshot && (
-                      <div className="codex-reset-credit-confirm-details-title">
-                        {t("codex.quota.resetCreditDetailsTitle", "重置次数明细")}
-                      </div>
-                    )}
-                    {resetCreditConfirmSnapshot?.snapshot?.credits.map((credit, index) => (
-                        <div
-                          className="codex-reset-credit-confirm-detail"
-                          key={
-                            credit.id || `${credit.status || "credit"}-${index}`
-                          }
-                        >
-                          <span
-                            className={`codex-reset-credit-confirm-detail-status ${getResetCreditStatusTone(credit)}`}
-                          >
-                            {getResetCreditStatusLabel(credit)}
-                          </span>
-                          <span>
-                            {t("codex.quota.resetCreditGrantedAt", "发放")}：
-                            <strong>
-                              {formatResetCreditAbsoluteTime(credit.granted_at)}
-                            </strong>
-                          </span>
-                          <span>
-                            {t("codex.quota.resetCreditExpiresAt", "到期")}：
-                            <strong>
-                              {formatResetCreditTime(credit.expires_at)}
-                            </strong>
-                          </span>
+                    {resetCreditConfirmLoading ? (
+                      <div className="codex-reset-credit-details-skeleton" aria-hidden="true">
+                        <div className="codex-reset-credit-confirm-details-title">
+                          {t("codex.quota.resetCreditDetailsTitle", "重置次数明细")}
                         </div>
-                    ))}
-                    {resetCreditConfirmSnapshot?.snapshot?.credits.length === 0 && (
-                      <div className="codex-reset-credit-confirm-empty">
-                        {t("codex.quota.resetCreditNoRecords", "暂无重置记录")}
+                        <div className="codex-reset-credit-detail-skeleton-row">
+                          <span className="codex-reset-credit-skeleton-pill" />
+                          <span className="codex-reset-credit-skeleton-bar" />
+                          <span className="codex-reset-credit-skeleton-bar is-short" />
+                        </div>
                       </div>
+                    ) : (
+                      <>
+                        {resetCreditConfirmSnapshot?.snapshot && (
+                          <div className="codex-reset-credit-confirm-details-title">
+                            {t("codex.quota.resetCreditDetailsTitle", "重置次数明细")}
+                          </div>
+                        )}
+                        {resetCreditConfirmSnapshot?.snapshot?.credits.map((credit, index) => (
+                          <div
+                            className="codex-reset-credit-confirm-detail"
+                            key={
+                              credit.id || `${credit.status || "credit"}-${index}`
+                            }
+                          >
+                            <span
+                              className={`codex-reset-credit-confirm-detail-status ${getResetCreditStatusTone(credit)}`}
+                            >
+                              {getResetCreditStatusLabel(credit)}
+                            </span>
+                            <span>
+                              {t("codex.quota.resetCreditGrantedAt", "发放")}：
+                              <strong>
+                                {formatResetCreditAbsoluteTime(credit.granted_at)}
+                              </strong>
+                            </span>
+                            <span>
+                              {t("codex.quota.resetCreditExpiresAt", "到期")}：
+                              <strong>
+                                {formatResetCreditTime(credit.expires_at)}
+                              </strong>
+                            </span>
+                          </div>
+                        ))}
+                        {resetCreditConfirmSnapshot?.snapshot?.credits.length === 0 && (
+                          <div className="codex-reset-credit-confirm-empty">
+                            {t("codex.quota.resetCreditNoRecords", "暂无重置记录")}
+                          </div>
+                        )}
+                      </>
                     )}
                   </CodexResetHistory>
                 </div>
@@ -2631,7 +2670,7 @@ export function CodexAccountsOverviewPanel(
                             onClick={() =>
                               void copyAccountNoteValue(
                                 "modal:otp",
-                                activeAccountNoteOtpToken,
+                                getMfaOtpToken(activeAccountNoteForm.twoFactorSecret),
                               )
                             }
                             disabled={activeAccountNoteSaving}
@@ -2950,7 +2989,8 @@ export function CodexAccountsOverviewPanel(
             accountIds={localAccessCollection?.accountIds ?? []}
             pausedAccountIds={localAccessCollection?.pausedAccountIds}
             officialAccountBindings={localAccessCollection?.officialAccountBindings}
-            accounts={accounts}
+            accounts={localAccessHealthAccounts}
+            unconfirmedAccountIds={localAccessUnconfirmedAccountIds}
             accountHealth={localAccessState?.accountHealth ?? []}
             accountPoolHealth={localAccessState?.accountPoolHealth ?? []}
             recoverySuppressedAccountIds={
@@ -2967,69 +3007,45 @@ export function CodexAccountsOverviewPanel(
               const account = accounts.find((item) => item.id === accountId);
               if (!account) return;
               setShowLocalAccessHealthModal(false);
-              if (isCodexChatgptPlanAccount(account) || localAccessCollection?.officialAccountBindings?.[accountId]) requestCodexOfficialAuthorizationManagement();
-              else openCodexAddModal("tempLogin", account);
+              openCodexAddModal("tempLogin", account);
             }}
           />
 
           <CodexLocalAccessModal
             isOpen={showLocalAccessModal}
+            pageActive={props.active}
             mode={localAccessModalMode}
             state={localAccessState}
             onStateChange={setLocalAccessState}
             addressKind={selectedLocalAccessAddressKind}
             addressOptions={localAccessAddressOptions}
             onAddressKindChange={handleLocalAccessAddressKindChange}
-            accounts={accounts}
+            accounts={localAccessMemberAccounts}
+            healthAccounts={localAccessHealthAccounts}
+            unconfirmedAccountIds={localAccessUnconfirmedAccountIds}
+            currentQuotaPoolSummary={localAccessQuotaPoolSummary}
             accountsLoaded={store.accountsLoaded}
             accountGroups={codexGroups}
             onAddGrokMember={handleCreateGrokUpstreamAccount}
-            memberView={
-              localAccessModalMode === "members"
-                ? {
-                    accounts: filteredAccounts,
-                    activeGroupId,
-                    compareAccounts: props.compareAccountsBySort,
-                    searchQuery,
-                    filterTypes,
-                    tagFilter,
-                    groupFilter,
-                    tierFilterOptions,
-                    tierFilterAllLabel: t("common.shared.filter.all", {
-                      count: tierCounts.all,
-                    }),
-                    availableTags,
-                    groupFilterOptions: codexOverviewGroupFilterOptions,
-                    onSearchQueryChange: setSearchQuery,
-                    onToggleFilterType: toggleFilterTypeValue,
-                    onClearFilterTypes: clearFilterTypes,
-                    onToggleTagFilter: toggleTagFilterValue,
-                    onClearTagFilter: clearTagFilter,
-                    onToggleGroupFilter: toggleGroupFilterValue,
-                    onClearGroupFilter: clearGroupFilter,
-                  }
-                : undefined
-            }
+            memberView={localAccessModalMode === "members" ? localAccessMemberView : undefined}
             initialSelectedIds={localAccessModalSelectedIds}
             maskAccountText={maskAccountText}
             onClose={() => setShowLocalAccessModal(false)}
             onOpenFullPage={openCodexApiServicePage}
             onSaveAccounts={({
               accountIds,
-              restrictFreeAccounts,
               backupAccountIds,
               preferredAccountIds,
-              sessionIdentityMappingEnabled,
+              sessionIdentityMappingEnabled, switchNoticeMode,
               sessionAffinity,
               sessionAffinityTtlMs,
               imageGenerationAccountPolicies,
               officialAccountBindings,
             }) =>
               handleSaveLocalAccessAccounts(accountIds, {
-                restrictFreeAccounts,
                 backupAccountIds,
                 preferredAccountIds,
-                sessionIdentityMappingEnabled,
+                sessionIdentityMappingEnabled, switchNoticeMode,
                 sessionAffinity,
                 sessionAffinityTtlMs,
                 imageGenerationAccountPolicies,

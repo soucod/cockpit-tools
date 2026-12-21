@@ -3,7 +3,7 @@
 //! and guarantees zero double-counting of `thinking_tokens`.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -52,6 +52,7 @@ pub enum DataSourceKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TimeGranularity {
+    Hour,
     Day,
     Week,
     Month,
@@ -325,6 +326,8 @@ pub struct HeatmapDayPoint {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanMetadata {
+    #[serde(skip)]
+    pub discovery_error: Option<String>,
     pub data_dir: String,
     pub data_dir_exists: bool,
     pub scanned_at: String,
@@ -336,6 +339,8 @@ pub struct ScanMetadata {
     pub brain_dirs_found: usize,
     #[serde(default)]
     pub cli_sessions_found: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instance_data_dirs: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -365,7 +370,7 @@ pub struct FilterOptionsCatalog {
     pub max_date: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KpiSummary {
     pub exact: ExactTokenTotals,
@@ -401,6 +406,8 @@ pub struct AppliedFilters {
     /// `""`, `"main"`, `"swarm"`, or `"subagent"`
     pub kind: String,
     pub search: String,
+    #[serde(default)]
+    pub source: String,
     pub tz_offset_minutes: i32,
 }
 
@@ -416,6 +423,34 @@ pub struct DashboardSummaryResponse {
     pub by_model: Vec<ModelUsageSummary>,
     pub by_workspace: Vec<WorkspaceUsageSummary>,
     pub by_kind: Vec<KindUsageSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_activity: Option<UsageActivityPage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageActivityRow {
+    pub timestamp: Option<String>,
+    pub conversation_id: String,
+    pub conversation_title: String,
+    pub source: String,
+    pub model_id: String,
+    pub model_display_name: String,
+    pub api_provider: String,
+    pub exact_turn_count: usize,
+    pub estimated_turn_count: usize,
+    pub exact: ExactTokenTotals,
+    pub estimated_total_tokens: u64,
+    pub estimated_cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageActivityPage {
+    pub items: Vec<UsageActivityRow>,
+    pub page: usize,
+    pub total_pages: usize,
+    pub total_items: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -497,6 +532,9 @@ pub struct DashboardQueryRequest {
     pub workspace: Option<String>,
     pub kind: Option<String>,
     pub search: Option<String>,
+    pub source: Option<String>,
+    pub usage_page: Option<usize>,
+    /// A fixed offset for callers that explicitly request one. Otherwise use the system time zone.
     pub tz_offset_minutes: Option<i32>,
     pub sort: Option<String>,
     pub order: Option<String>,
@@ -525,6 +563,14 @@ pub struct ResolvedTurnGroup {
     pub estimated: TurnEstimatedTotals,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExactTurnRef {
+    pub ts_ms: Option<i64>,
+    pub model_slice_idx: usize,
+    pub msg_hash: (u64, u64),
+    pub exact: ExactTokenTotals,
+}
+
 #[derive(Debug, Clone)]
 pub struct ScannedConversation {
     pub summary: ConversationSummaryItem,
@@ -534,16 +580,18 @@ pub struct ScannedConversation {
     pub turn_groups: Vec<ResolvedTurnGroup>,
     pub model_breakdown: Vec<ConversationModelSlice>,
     pub children: Vec<ChildConversationRef>,
+    pub exact_turn_refs: Vec<ExactTurnRef>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ScanResult {
     pub scan: ScanMetadata,
     pub data_dir: std::path::PathBuf,
-    pub cli_data_dir: Option<std::path::PathBuf>,
+    pub companion_data_dirs: HashMap<String, std::sync::Arc<std::path::Path>>,
     pub dynamic_enum_map: HashMap<String, String>,
     pub conversations: Vec<ScannedConversation>,
     pub index_by_id: HashMap<String, usize>,
+    pub seen_message_hashes: HashSet<(u64, u64)>,
 }
 
 #[derive(Debug, Clone)]

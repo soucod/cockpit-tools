@@ -78,6 +78,8 @@ pub struct ServerStatus {
     pub automation_switch_targets: Vec<String>,
     #[serde(default)]
     pub automation_query_targets: Vec<String>,
+    #[serde(default)]
+    pub automation_features: Vec<String>,
 }
 
 /// 用户配置（持久化存储）
@@ -468,6 +470,9 @@ pub struct UserConfig {
     /// T3 Code 启动路径（为空则使用默认路径）
     #[serde(default = "default_t3code_app_path")]
     pub t3code_app_path: String,
+    /// Orca 启动路径（为空则使用默认路径）
+    #[serde(default = "default_orca_app_path")]
+    pub orca_app_path: String,
     /// Trae 启动路径（为空则使用默认路径）
     #[serde(default = "default_trae_app_path")]
     pub trae_app_path: String,
@@ -571,9 +576,20 @@ pub struct UserConfig {
     /// 是否启用自动切号
     #[serde(default = "default_auto_switch_enabled")]
     pub auto_switch_enabled: bool,
+    #[serde(default)]
+    pub auto_switch_weekly_reset_first: bool,
     /// 自动切号阈值（百分比），任意模型配额低于此值触发
     #[serde(default = "default_auto_switch_threshold")]
     pub auto_switch_threshold: i32,
+    /// Antigravity account model families; absent thresholds inherit legacy window rules.
+    #[serde(default = "default_auto_switch_family_enabled")]
+    pub auto_switch_claude_enabled: bool,
+    #[serde(default)]
+    pub auto_switch_claude_threshold: Option<i32>,
+    #[serde(default = "default_auto_switch_family_enabled")]
+    pub auto_switch_antigravity_enabled: bool,
+    #[serde(default)]
+    pub auto_switch_antigravity_threshold: Option<i32>,
     /// 是否启用 Credits 阈值自动切号
     #[serde(default = "default_auto_switch_credits_enabled")]
     pub auto_switch_credits_enabled: bool,
@@ -604,6 +620,9 @@ pub struct UserConfig {
     /// 是否启用 Codex 自动切号
     #[serde(default = "default_codex_auto_switch_enabled")]
     pub codex_auto_switch_enabled: bool,
+    /// 仅在自动重启桌面实例时，允许中断并恢复运行中的回合。
+    #[serde(default)]
+    pub codex_auto_switch_while_running: bool,
     /// Codex 短周期自动切号阈值；缺少时长时用于 primary_window（百分比）
     #[serde(default = "default_codex_auto_switch_primary_threshold")]
     pub codex_auto_switch_primary_threshold: i32,
@@ -1040,6 +1059,7 @@ pub fn normalize_startup_page(value: &str) -> String {
         "qoder-cn",
         "zcode",
         "t3code",
+        "orca",
         "trae",
         "trae-solo",
         "trae-cn",
@@ -1201,6 +1221,9 @@ fn default_zcode_app_path() -> String {
 fn default_t3code_app_path() -> String {
     String::new()
 }
+fn default_orca_app_path() -> String {
+    String::new()
+}
 fn default_trae_app_path() -> String {
     String::new()
 }
@@ -1282,6 +1305,9 @@ fn default_auto_switch_enabled() -> bool {
 }
 fn default_auto_switch_threshold() -> i32 {
     5
+}
+fn default_auto_switch_family_enabled() -> bool {
+    true
 }
 fn default_auto_switch_credits_enabled() -> bool {
     false
@@ -1564,6 +1590,7 @@ impl Default for UserConfig {
             qoder_cli_path: String::new(),
             zcode_app_path: default_zcode_app_path(),
             t3code_app_path: default_t3code_app_path(),
+            orca_app_path: default_orca_app_path(),
             trae_app_path: default_trae_app_path(),
             trae_solo_app_path: default_trae_app_path(),
             trae_cn_app_path: default_trae_app_path(),
@@ -1608,7 +1635,12 @@ impl Default for UserConfig {
             antigravity_dual_switch_no_restart_enabled:
                 default_antigravity_dual_switch_no_restart_enabled(),
             auto_switch_enabled: default_auto_switch_enabled(),
+            auto_switch_weekly_reset_first: false,
             auto_switch_threshold: default_auto_switch_threshold(),
+            auto_switch_claude_enabled: true,
+            auto_switch_claude_threshold: None,
+            auto_switch_antigravity_enabled: true,
+            auto_switch_antigravity_threshold: None,
             auto_switch_credits_enabled: default_auto_switch_credits_enabled(),
             auto_switch_credits_threshold: default_auto_switch_credits_threshold(),
             auto_switch_window_thresholds_enabled: default_auto_switch_window_thresholds_enabled(),
@@ -1619,6 +1651,7 @@ impl Default for UserConfig {
             auto_switch_account_scope_mode: default_auto_switch_account_scope_mode(),
             auto_switch_selected_account_ids: default_auto_switch_selected_account_ids(),
             codex_auto_switch_enabled: default_codex_auto_switch_enabled(),
+            codex_auto_switch_while_running: false,
             codex_auto_switch_primary_threshold: default_codex_auto_switch_primary_threshold(),
             codex_auto_switch_secondary_threshold: default_codex_auto_switch_secondary_threshold(),
             codex_auto_switch_account_scope_mode: default_codex_auto_switch_account_scope_mode(),
@@ -1721,6 +1754,12 @@ pub(crate) fn global_proxy_applies(config: &UserConfig, platform: Option<&str>) 
 }
 
 impl UserConfig {
+    pub(crate) fn allows_codex_active_switch(&self) -> bool {
+        self.codex_auto_switch_enabled
+            && self.codex_auto_switch_while_running
+            && self.codex_launch_on_switch
+    }
+
     pub(crate) fn platform_proxy_override(&self, platform: &str) -> Option<&PlatformProxyConfig> {
         self.platform_proxies.get(platform).filter(|proxy| proxy.enabled)
     }
@@ -2964,6 +3003,7 @@ pub fn init_server_status(actual_port: u16, auth_token: String) -> Result<(), St
         automation_version: super::automation_protocol::VERSION,
         automation_switch_targets: vec![super::automation_protocol::CODEBUDDY_CN_CLI_TARGET.into()],
         automation_query_targets: vec![super::automation_protocol::CODEBUDDY_CN_CLI_TARGET.into()],
+        automation_features: vec![super::automation_protocol::CLIENT_ACTIONS_FEATURE.into()],
     };
 
     save_server_status(&status)?;

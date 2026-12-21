@@ -521,7 +521,7 @@ export function WorkbuddyModelProbeModal({
                     <div className="wb-probe-scope-options">
                       <button
                         type="button"
-                        className={`wb-probe-scope-btn${scope === 'all' ? ' active' : ''}`}
+                        className={`btn btn-sm ${scope === 'all' ? 'btn-primary' : 'btn-secondary'}`}
                         aria-pressed={scope === 'all'}
                         onClick={() => setScope('all')}
                       >
@@ -529,7 +529,7 @@ export function WorkbuddyModelProbeModal({
                       </button>
                       <button
                         type="button"
-                        className={`wb-probe-scope-btn${scope === 'selected' ? ' active' : ''}`}
+                        className={`btn btn-sm ${scope === 'selected' ? 'btn-primary' : 'btn-secondary'}`}
                         aria-pressed={scope === 'selected'}
                         onClick={() => setScope('selected')}
                         disabled={!selectedAccountIds || selectedAccountIds.length === 0}
@@ -538,7 +538,7 @@ export function WorkbuddyModelProbeModal({
                       </button>
                       <button
                         type="button"
-                        className={`wb-probe-scope-btn${scope === 'current' ? ' active' : ''}`}
+                        className={`btn btn-sm ${scope === 'current' ? 'btn-primary' : 'btn-secondary'}`}
                         aria-pressed={scope === 'current'}
                         onClick={() => setScope('current')}
                         disabled={!currentAccountId || !accounts.some((account) => account.id === currentAccountId)}

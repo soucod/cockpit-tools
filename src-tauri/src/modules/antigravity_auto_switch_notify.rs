@@ -63,11 +63,19 @@ pub(super) fn dispatch(
     switched: &Account,
     groups: &AutoSwitchGroups,
     trigger: &AutoSwitchTriggerContext,
+    restart_notice: Option<&str>,
 ) {
-    logger::log_info(&format!(
-        "[AutoSwitch] 自动切号成功: from_id={}, to_id={}, rule={}",
-        current.id, switched.id, trigger.rule
-    ));
+    if let Some(notice) = restart_notice {
+        logger::log_warn(&format!(
+            "[AutoSwitch] 凭据已切换，桌面端需要手动重启: from_id={}, to_id={}, rule={}, notice={notice}",
+            current.id, switched.id, trigger.rule
+        ));
+    } else {
+        logger::log_info(&format!(
+            "[AutoSwitch] 自动切号成功: from_id={}, to_id={}, rule={}",
+            current.id, switched.id, trigger.rule
+        ));
+    }
     let Some(app) = crate::get_app_handle() else {
         return;
     };
@@ -83,22 +91,24 @@ pub(super) fn dispatch(
         logger::log_warn(&format!("[AutoSwitch] 广播切号事件失败: {error}"));
     }
 
-    let should_send = {
+    let should_send = restart_notice.is_some() || {
         let mut cooldowns = LAST_SENT.lock().unwrap_or_else(|error| error.into_inner());
         reserve_notification(&mut cooldowns, &current.id, &switched.id, Instant::now())
     };
     if should_send {
         let title = i18n::translate(locale, "accounts.autoSwitch.notificationTitle", &[]);
-        let body = i18n::translate(
-            locale,
-            "accounts.autoSwitch.notificationBody",
-            &[
-                ("from", event.from),
-                ("fromQuota", &event.from_quota),
-                ("to", event.to),
-                ("toQuota", &event.to_quota),
-            ],
-        );
+        let body = restart_notice.map(str::to_owned).unwrap_or_else(|| {
+            i18n::translate(
+                locale,
+                "accounts.autoSwitch.notificationBody",
+                &[
+                    ("from", event.from),
+                    ("fromQuota", &event.from_quota),
+                    ("to", event.to),
+                    ("toQuota", &event.to_quota),
+                ],
+            )
+        });
         send_native_notification(app, title, body);
     }
 }
@@ -130,4 +140,75 @@ fn send_native_notification(app: &AppHandle, title: String, body: String) {
             logger::log_warn(&format!("[AutoSwitch] 原生通知发送失败: {error}"));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{quota::CreditInfo, QuotaData, TokenData};
+
+    fn sample_account() -> Account {
+        Account::new(
+            "current".into(),
+            "current@example.test".into(),
+            TokenData::new("access".into(), "refresh".into(), 3600, None, None, None),
+        )
+    }
+
+    #[test]
+    fn quota_text_uses_lowest_monitored_group_and_falls_back_when_unknown() {
+        let groups = AutoSwitchGroups::legacy(
+            super::super::default_auto_switch_groups()
+                .into_iter()
+                .filter(|group| matches!(group.id.as_str(), "g4_carbon" | "claude_45"))
+                .collect(),
+        );
+        let mut account = sample_account();
+        assert_eq!(quota_text(&account, &groups, false), "—");
+
+        let mut quota = QuotaData::new();
+        quota.add_model("gemini-4-carbon-high".into(), None, 95, String::new());
+        quota.add_model("claude-opus-5-5".into(), None, 18, String::new());
+        quota.add_model("gemini-3.8-flash".into(), None, 0, String::new());
+        account.quota = Some(quota);
+        assert_eq!(quota_text(&account, &groups, false), "18%");
+        assert_eq!(quota_text(&account, &groups, true), "18%");
+
+        account.quota.as_mut().unwrap().credits.push(CreditInfo {
+            credit_type: "AI".into(),
+            credit_amount: Some("1,250.50".into()),
+            minimum_credit_amount_for_usage: None,
+        });
+        assert_eq!(quota_text(&account, &groups, true), "1250.5");
+        assert_eq!(quota_text(&account, &groups, false), "18%");
+    }
+
+    #[test]
+    fn repeated_switch_is_suppressed_until_ten_minutes_have_elapsed() {
+        let mut cooldowns = SwitchCooldowns::new();
+        let now = Instant::now();
+        assert!(reserve_notification(&mut cooldowns, "a", "b", now));
+        assert!(!reserve_notification(
+            &mut cooldowns,
+            "a",
+            "b",
+            now + COOLDOWN - Duration::from_millis(1),
+        ));
+        assert!(reserve_notification(
+            &mut cooldowns,
+            "a",
+            "b",
+            now + COOLDOWN,
+        ));
+    }
+
+    #[test]
+    fn different_targets_and_reverse_switches_use_independent_cooldowns() {
+        let mut cooldowns = SwitchCooldowns::new();
+        let now = Instant::now();
+        assert!(reserve_notification(&mut cooldowns, "a", "b", now));
+        assert!(reserve_notification(&mut cooldowns, "a", "c", now));
+        assert!(reserve_notification(&mut cooldowns, "b", "a", now));
+        assert!(!reserve_notification(&mut cooldowns, "a", "b", now));
+    }
 }

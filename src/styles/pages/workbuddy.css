@@ -81,16 +81,6 @@
   text-decoration: underline;
 }
 
-.workbuddy-accounts-page .quota-error-detail {
-  white-space: pre-wrap;
-  word-break: break-word;
-  line-height: 1.4;
-}
-
-.workbuddy-accounts-page .workbuddy-usage-detail-modal {
-  max-width: 560px;
-}
-
 .workbuddy-accounts-page .workbuddy-quota-query-modal {
   max-width: 720px;
 }
@@ -612,7 +602,6 @@
 }
 
 /* WorkBuddy model probe */
-.workbuddy-probe-toolbar { display: flex; justify-content: flex-end; margin-bottom: 12px; }
 .modal-content.workbuddy-model-probe-modal {
   --probe-inset: clamp(14px, 4vw, 24px);
   --probe-gap: 16px;
@@ -728,6 +717,7 @@
   line-height: 1.4;
 }
 
+.wb-probe-scope-options,
 .wb-probe-account-controls {
   display: flex;
   flex-wrap: wrap;
@@ -863,7 +853,7 @@
 
 /* WorkBuddy 模型探测：配置与结果视图（上游整合时丢失的样式，按当前 DOM 结构补全） */
 
-/* 配置：账号与范围 */
+/* 配置：账号 */
 .wb-probe-account-name {
   min-width: 0;
   overflow: hidden;
@@ -879,34 +869,6 @@
   font-size: 13px;
   font-weight: 500;
 }
-.wb-probe-scope-options {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.wb-probe-scope-btn {
-  appearance: none;
-  padding: 6px 11px;
-  border: 1px solid var(--border-light);
-  border-radius: var(--radius-sm);
-  background: var(--bg-surface);
-  color: var(--text-secondary);
-  font: inherit;
-  font-size: 12px;
-  line-height: 1.4;
-  cursor: pointer;
-  transition: border-color .15s, background .15s, color .15s;
-}
-.wb-probe-scope-btn:hover:not(:disabled) { border-color: var(--primary); color: var(--text-primary); }
-.wb-probe-scope-btn.active {
-  border-color: var(--primary);
-  background: var(--primary-light);
-  color: var(--primary);
-  font-weight: 600;
-}
-.wb-probe-scope-btn:disabled { opacity: .45; cursor: default; }
 .wb-probe-quiet {
   appearance: none;
   display: inline-flex;
@@ -922,7 +884,6 @@
 }
 .wb-probe-quiet:hover:not(:disabled) { text-decoration: underline; }
 .wb-probe-quiet:disabled { opacity: .5; cursor: not-allowed; }
-.wb-probe-scope-btn:focus-visible,
 .wb-probe-quiet:focus-visible,
 .wb-probe-cell:focus-visible {
   outline: 2px solid var(--primary);
@@ -1086,16 +1047,26 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.wb-probe-detail-identity > span {
+.wb-probe-detail-account {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.wb-probe-detail-account > span:first-child {
   color: var(--text-secondary);
   font-size: 12px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.wb-probe-detail > p {
+.wb-probe-detail-account > .tier-badge { flex: none; }
+.wb-probe-detail > .wb-probe-detail-message {
   margin: 0;
-  color: var(--text-secondary);
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
   font-size: 12px;
   line-height: 1.5;
   overflow-wrap: anywhere;

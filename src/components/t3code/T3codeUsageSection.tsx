@@ -22,11 +22,25 @@ import {
 import * as t3codeInstanceService from '../../services/t3codeInstanceService';
 import type {
   T3CodeUsageMetricMode,
+  T3CodeUsageQuery,
   T3CodeUsageRangeDays,
   T3CodeUsageResponse,
   T3CodeUsageSourceScope,
 } from '../../types/t3codeUsage';
 import '../usage/usageEditorial.css';
+
+export interface T3codeUsageCustomSource {
+  peekCache: (instanceId: string, days: T3CodeUsageRangeDays) => T3CodeUsageResponse | null;
+  getSummary: (query: T3CodeUsageQuery) => Promise<T3CodeUsageResponse>;
+  scopeOnlyLabel: string;
+  loadingTitle: string;
+  emptyTitle: string;
+  emptyDesc: string;
+  notRunningTitle: string;
+  notRunningDesc: string;
+  startLabel: string;
+  offlineCachedNotice: (time: string) => string;
+}
 
 interface T3codeUsageSectionProps {
   targetId: string;
@@ -34,6 +48,7 @@ interface T3codeUsageSectionProps {
   onSelectTarget: (id: string) => void;
   t3Running: boolean;
   onStartT3: () => Promise<void>;
+  customSource?: T3codeUsageCustomSource;
 }
 
 const RANGE_OPTIONS: readonly T3CodeUsageRangeDays[] = [1, 7, 30, 90];
@@ -60,17 +75,63 @@ function providerDisplayName(provider: string): string {
   return PROVIDER_DISPLAY_NAMES[provider] ?? provider;
 }
 
-function formatAxisDate(raw: string, hourly: boolean, lang: string): string {
+function formatWithTimeZone(
+  date: Date,
+  lang: string,
+  options: Intl.DateTimeFormatOptions,
+  timeZone?: string,
+): string | null {
+  if (timeZone) {
+    try {
+      return new Intl.DateTimeFormat(lang, { ...options, timeZone }).format(date);
+    } catch {
+      // Fall back to the runtime time zone when the reported zone is unrecognized.
+    }
+  }
+  try {
+    return new Intl.DateTimeFormat(lang, options).format(date);
+  } catch {
+    return null;
+  }
+}
+
+function formatAxisDate(raw: string, hourly: boolean, lang: string, timeZone?: string): string {
   if (!raw) return '';
   const date = hourly ? new Date(raw) : new Date(`${raw}T00:00:00`);
   if (Number.isNaN(date.getTime())) return raw;
-  try {
-    return hourly
-      ? new Intl.DateTimeFormat(lang, { hour: '2-digit', minute: '2-digit', hour12: false }).format(date)
-      : new Intl.DateTimeFormat(lang, { month: 'short', day: 'numeric' }).format(date);
-  } catch {
-    return raw;
-  }
+  return (
+    formatWithTimeZone(
+      date,
+      lang,
+      hourly
+        ? { hour: '2-digit', minute: '2-digit', hour12: false }
+        : { month: 'short', day: 'numeric' },
+      hourly ? timeZone : undefined,
+    ) ?? raw
+  );
+}
+
+function formatPeriodTooltip(raw: string, hourly: boolean, lang: string, timeZone?: string): string {
+  if (!raw) return '';
+  const date = hourly ? new Date(raw) : new Date(`${raw}T00:00:00`);
+  if (Number.isNaN(date.getTime())) return raw;
+  return (
+    formatWithTimeZone(
+      date,
+      lang,
+      hourly
+        ? {
+            month: 'short',
+            day: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+            timeZoneName: 'short',
+          }
+        : { year: 'numeric', month: 'short', day: 'numeric' },
+      hourly ? timeZone : undefined,
+    ) ?? raw
+  );
 }
 
 function formatSyncTimestamp(ms: number | null | undefined, lang: string): string {
@@ -94,21 +155,29 @@ export function T3codeUsageSection({
   onSelectTarget,
   t3Running,
   onStartT3,
+  customSource,
 }: T3codeUsageSectionProps) {
   const { t, i18n } = useTranslation();
   const lang = i18n.resolvedLanguage || i18n.language || 'en';
+  const peekCacheFn = customSource?.peekCache ?? peekT3codeUsageCache;
+  const getSummaryFn = customSource?.getSummary ?? getT3codeUsageSummary;
 
   const [rangeDays, setRangeDays] = useState<T3CodeUsageRangeDays>(30);
   const [metric, setMetric] = useState<T3CodeUsageMetricMode>('cost');
   const [providerFilter, setProviderFilter] = useState<string>('all');
   const [sourceScope, setSourceScope] = useState<T3CodeUsageSourceScope>('all');
   const [detailTab, setDetailTab] = useState<'model' | 'day'>('model');
-  const [response, setResponse] = useState<T3CodeUsageResponse | null>(() =>
-    peekT3codeUsageCache(targetId, 30),
-  );
+  const [snapshot, setSnapshot] = useState(() => ({
+    instanceId: targetId,
+    rangeDays,
+    response: peekCacheFn(targetId, rangeDays),
+  }));
   const [loading, setLoading] = useState(false);
   const [openingWindow, setOpeningWindow] = useState(false);
   const reqSeqRef = useRef(0);
+  const response = snapshot.instanceId === targetId && snapshot.rangeDays === rangeDays
+    ? snapshot.response
+    : null;
 
   const loadUsage = useCallback(
     async (
@@ -117,60 +186,61 @@ export function T3codeUsageSection({
       options?: { forceLive?: boolean },
     ) => {
       const seq = ++reqSeqRef.current;
-      const mem = peekT3codeUsageCache(instanceId, days);
-      if (mem) {
-        setResponse(mem);
-      } else {
-        try {
-          const disk = await getT3codeUsageSummary(
-            buildT3codeUsageQuery(instanceId, days, { cacheOnly: true }),
-          );
-          if (seq === reqSeqRef.current) {
-            setResponse(disk);
-          }
-        } catch {
-          // Keep proceeding to live fetch if disk cache fails.
-        }
-      }
-
       setLoading(true);
+      let lastResponse = peekCacheFn(instanceId, days);
+      const showResponse = (next: T3CodeUsageResponse) => {
+        lastResponse = next;
+        setSnapshot({ instanceId, rangeDays: days, response: next });
+      };
       try {
-        const live = await getT3codeUsageSummary(
+        if (!lastResponse) {
+          try {
+            lastResponse = await getSummaryFn(
+              buildT3codeUsageQuery(instanceId, days, { cacheOnly: true }),
+            );
+          } catch {
+            // A failed cache read still allows a live fetch for the current selection.
+          }
+        }
+        if (seq !== reqSeqRef.current) return;
+        if (lastResponse) showResponse(lastResponse);
+
+        const live = await getSummaryFn(
           buildT3codeUsageQuery(instanceId, days, {
             provisional: !options?.forceLive,
             cacheOnly: false,
           }),
         );
         if (seq !== reqSeqRef.current) return;
-        setResponse(live);
+        showResponse(live);
 
         const stillRefreshing =
           !options?.forceLive &&
           live.liveConnected &&
           Boolean(live.summary?.sources?.some((source) => source.refreshing));
         if (stillRefreshing) {
-          const settled = await getT3codeUsageSummary(
+          const settled = await getSummaryFn(
             buildT3codeUsageQuery(instanceId, days, {
               provisional: false,
               cacheOnly: false,
             }),
           );
           if (seq === reqSeqRef.current) {
-            setResponse(settled);
+            showResponse(settled);
           }
         }
       } catch (error) {
         if (seq === reqSeqRef.current) {
-          setResponse((prev) => ({
+          showResponse({
             instanceId,
-            stateDir: prev?.stateDir ?? '',
+            stateDir: lastResponse?.stateDir ?? '',
             t3Running,
             liveConnected: false,
-            fromCache: Boolean(prev?.summary),
-            fetchedAt: prev?.fetchedAt ?? null,
-            summary: prev?.summary ?? null,
+            fromCache: Boolean(lastResponse?.summary),
+            fetchedAt: lastResponse?.fetchedAt ?? null,
+            summary: lastResponse?.summary ?? null,
             error: String(error),
-          }));
+          });
         }
       } finally {
         if (seq === reqSeqRef.current) {
@@ -178,11 +248,12 @@ export function T3codeUsageSection({
         }
       }
     },
-    [t3Running],
+    [t3Running, peekCacheFn, getSummaryFn],
   );
 
   useEffect(() => {
     void loadUsage(targetId, rangeDays, { forceLive: false });
+    return () => { ++reqSeqRef.current; };
   }, [targetId, rangeDays, loadUsage]);
 
   const hourly = rangeDays === 1;
@@ -207,12 +278,13 @@ export function T3codeUsageSection({
     return base;
   }, [aggregated.availableProviders, t]);
 
+  const scopeOnlyLabel = customSource?.scopeOnlyLabel ?? t('t3code.usageStats.scopeT3Only', '仅 T3 目录');
   const scopeOptions = useMemo<SingleSelectOption[]>(
     () => [
       { value: 'all', label: t('t3code.usageStats.scopeAll', '全部来源') },
-      { value: 't3_only', label: t('t3code.usageStats.scopeT3Only', '仅 T3 目录') },
+      { value: 't3_only', label: scopeOnlyLabel },
     ],
-    [t],
+    [scopeOnlyLabel, t],
   );
 
   const colorForProvider = useCallback(
@@ -231,9 +303,14 @@ export function T3codeUsageSection({
     [metric, lang],
   );
 
+  const summaryTimeZone = response?.summary?.timeZone;
   const chartLabels = useMemo(
-    () => aggregated.periodKeys.map((key) => formatAxisDate(key, hourly, lang)),
-    [aggregated.periodKeys, hourly, lang],
+    () => aggregated.periodKeys.map((key) => formatAxisDate(key, hourly, lang, summaryTimeZone)),
+    [aggregated.periodKeys, hourly, lang, summaryTimeZone],
+  );
+  const chartTooltipLabels = useMemo(
+    () => aggregated.periodKeys.map((key) => formatPeriodTooltip(key, hourly, lang, summaryTimeZone)),
+    [aggregated.periodKeys, hourly, lang, summaryTimeZone],
   );
 
   const chartSeries = useMemo(
@@ -422,7 +499,7 @@ export function T3codeUsageSection({
               />
             ) : null}
             <SingleSelectDropdown variant="compact"
-              value={providerFilter}
+              value={aggregated.activeProviderFilter}
               options={providerOptions}
               ariaLabel={t('t3code.usageStats.provider', '提供方')}
               onChange={setProviderFilter}
@@ -484,10 +561,12 @@ export function T3codeUsageSection({
         <div className="usage-editorial-notice" role="status">
           <span className="usage-editorial-notice__text">
             <Info size={14} />
-            {t('t3code.usageStats.offlineCachedNotice', {
-              time: formatSyncTimestamp(response?.fetchedAt, lang),
-              defaultValue: 'T3 Code 未连接，当前展示上次同步快照（{{time}}）。',
-            })}
+            {customSource
+              ? customSource.offlineCachedNotice(formatSyncTimestamp(response?.fetchedAt, lang))
+              : t('t3code.usageStats.offlineCachedNotice', {
+                  time: formatSyncTimestamp(response?.fetchedAt, lang),
+                  defaultValue: 'T3 Code 未连接，当前展示上次同步快照（{{time}}）。',
+                })}
           </span>
           <div className="usage-editorial-notice__actions">
             {!effectiveRunning ? (
@@ -497,7 +576,7 @@ export function T3codeUsageSection({
                 onClick={() => void onStartT3()}
               >
                 <Play size={13} />
-                {t('t3code.usageStats.startT3', '启动 T3 Code')}
+                {customSource?.startLabel ?? t('t3code.usageStats.startT3', '启动 T3 Code')}
               </button>
             ) : null}
           </div>
@@ -563,21 +642,23 @@ export function T3codeUsageSection({
         <div className="usage-editorial-empty">
           <h3 className="usage-editorial-empty__title">
             {loading
-              ? t('t3code.usageStats.loadingTitle', '正在从 T3 Code 读取用量统计…')
+              ? (customSource?.loadingTitle ?? t('t3code.usageStats.loadingTitle', '正在从 T3 Code 读取用量统计…'))
               : effectiveRunning
-                ? t('t3code.usageStats.emptyTitle', '暂无可展示的用量数据')
-                : t('t3code.usageStats.notRunningTitle', 'T3 Code 当前未运行')}
+                ? (customSource?.emptyTitle ?? t('t3code.usageStats.emptyTitle', '暂无可展示的用量数据'))
+                : (customSource?.notRunningTitle ?? t('t3code.usageStats.notRunningTitle', 'T3 Code 当前未运行'))}
           </h3>
           <p className="usage-editorial-empty__desc">
             {effectiveRunning
-              ? t(
+              ? (customSource?.emptyDesc ??
+                t(
                   't3code.usageStats.emptyDesc',
                   '请确认已在 T3 Code 中授权对应平台的用量读取权限，随后点击刷新。',
-                )
-              : t(
+                ))
+              : (customSource?.notRunningDesc ??
+                t(
                   't3code.usageStats.notRunningDesc',
                   '启动 T3 Code 后即可同步多平台 Token 与参考费用统计，同步成功后将自动缓存以便离线查看。',
-                )}
+                ))}
           </p>
           {!loading ? (
             effectiveRunning ? (
@@ -596,7 +677,7 @@ export function T3codeUsageSection({
                 onClick={() => void onStartT3()}
               >
                 <Play size={14} />
-                {t('t3code.usageStats.startT3', '启动 T3 Code')}
+                {customSource?.startLabel ?? t('t3code.usageStats.startT3', '启动 T3 Code')}
               </button>
             )
           ) : null}
@@ -621,9 +702,7 @@ export function T3codeUsageSection({
                     sessions: formatSessionUsageCount(aggregated.totalSessions),
                     defaultValue: '{{sessions}} 个会话 · API 估算',
                   })}
-                  {sourceScope === 't3_only'
-                    ? ` · ${t('t3code.usageStats.scopeT3Only', '仅 T3 目录')}`
-                    : ''}
+                  {sourceScope === 't3_only' ? ` · ${scopeOnlyLabel}` : ''}
                 </p>
               </div>
 
@@ -697,6 +776,7 @@ export function T3codeUsageSection({
                   : undefined
               }
               labels={chartLabels}
+              tooltipLabels={chartTooltipLabels}
               series={chartSeries}
               formatValue={formatMetric}
               totalLabel={t('t3code.usageStats.totals.title', '总计')}
@@ -823,8 +903,11 @@ export function T3codeUsageSection({
                     aggregated.byDay.map((row, idx) => (
                       <tr key={row.periodKey}>
                         <td className="usage-editorial-table__index">{idx + 1}</td>
-                        <td className="is-left is-primary">
-                          {formatAxisDate(row.periodKey, hourly, lang)}
+                        <td
+                          className="is-left is-primary"
+                          title={formatPeriodTooltip(row.periodKey, hourly, lang, summaryTimeZone)}
+                        >
+                          {formatAxisDate(row.periodKey, hourly, lang, summaryTimeZone)}
                         </td>
                         <td className="is-primary">
                           {formatEditorialUsd(row.costUsd, lang)}

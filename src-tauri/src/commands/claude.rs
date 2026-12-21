@@ -1,6 +1,7 @@
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
+#[cfg(not(target_os = "linux"))]
 use std::process::Command;
 use std::time::Instant;
 use tauri::AppHandle;
@@ -223,6 +224,9 @@ pub(crate) fn execute_claude_cli_command(
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
         let terminal_key = terminal.to_ascii_lowercase();
         let shell = if terminal_key == "pwsh" {
             super::codex_instance::terminal::windows_pwsh_executable()
@@ -240,6 +244,7 @@ pub(crate) fn execute_claude_cli_command(
         } else {
             let mut command_process = Command::new("cmd");
             command_process
+                .creation_flags(CREATE_NO_WINDOW.0)
                 .args(["/C", "start", ""])
                 .arg(&shell)
                 .args(["-NoExit", "-ExecutionPolicy", "Bypass", "-Command", command]);
@@ -252,18 +257,20 @@ pub(crate) fn execute_claude_cli_command(
 
     #[cfg(target_os = "linux")]
     {
+        use crate::commands::linux_terminal::command as terminal_command;
+
         let shell_command = format!("{}; exec bash", command);
         let mut cmd = if terminal == "system" || terminal.is_empty() {
-            Command::new("x-terminal-emulator")
+            terminal_command("x-terminal-emulator")
         } else {
-            Command::new(&terminal)
+            terminal_command(&terminal)
         };
 
         cmd.args(["-e", "bash", "-lc", &shell_command])
             .spawn()
             .or_else(|_| {
                 if terminal == "system" || terminal.is_empty() {
-                    Command::new("gnome-terminal")
+                    terminal_command("gnome-terminal")
                         .args(["--", "bash", "-lc", &shell_command])
                         .spawn()
                 } else {
@@ -275,7 +282,7 @@ pub(crate) fn execute_claude_cli_command(
             })
             .or_else(|_| {
                 if terminal == "system" || terminal.is_empty() {
-                    Command::new("konsole")
+                    terminal_command("konsole")
                         .args(["-e", "bash", "-lc", &shell_command])
                         .spawn()
                 } else {
@@ -285,7 +292,7 @@ pub(crate) fn execute_claude_cli_command(
                     ))
                 }
             })
-            .or_else(|_| Command::new("sh").args(["-lc", command]).spawn())
+            .or_else(|_| terminal_command("sh").args(["-lc", command]).spawn())
             .map_err(|e| format!("执行 Claude CLI 命令失败: {}", e))?;
         return Ok("已执行 Claude CLI 命令".to_string());
     }
@@ -363,10 +370,14 @@ pub async fn claude_get_desktop_login_component_storage(
 pub async fn import_claude_from_json(
     app: AppHandle,
     json_content: String,
-) -> Result<Vec<ClaudeAccount>, String> {
-    let accounts = claude_account::import_from_json(&json_content)?;
-    let _ = crate::modules::tray::update_tray_menu(&app);
-    Ok(accounts)
+) -> Result<claude_account::ClaudeJsonImportResult, String> {
+    let result = tauri::async_runtime::spawn_blocking(move || claude_account::import_from_json(&json_content))
+        .await
+        .map_err(|error| error.to_string())??;
+    if !result.imported.is_empty() {
+        let _ = crate::modules::tray::update_tray_menu(&app);
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -780,20 +791,25 @@ fn switch_claude_account_impl(account_id: String) -> Result<String, String> {
 
     let account = claude_account::load_account(&account_id)
         .ok_or_else(|| format!("Claude account not found: {}", account_id))?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let _desktop_switch = if matches!(
         account.auth_mode,
         ClaudeAuthMode::DesktopOAuth | ClaudeAuthMode::DesktopGateway
     ) {
-        // Keep the live profile, verified write-back and recorded active
-        // account in the same switch while ownership is checked over HTTP.
-        static DESKTOP_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        Some(DESKTOP_SWITCH.lock().map_err(|_| "无法获取 Claude Desktop 切换锁")?)
+        // Keep the live profile, outgoing backup and active account update
+        // within one switch.
+        Some(claude_account::CLAUDE_DESKTOP_SWITCH_LOCK
+            .lock()
+            .map_err(|_| "无法获取 Claude Desktop 切换锁")?)
     } else {
         None
     };
     let sync_warning = claude_account::inject_to_claude(&account_id)?;
-    claude_account::touch_last_used(&account_id)?;
+    crate::modules::provider_current_state::record_switch_time(
+        "Claude",
+        &account_id,
+        claude_account::touch_last_used,
+    );
     let current_platform = if matches!(
         account.auth_mode,
         ClaudeAuthMode::DesktopOAuth | ClaudeAuthMode::DesktopGateway

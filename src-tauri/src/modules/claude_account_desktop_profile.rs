@@ -78,6 +78,41 @@ fn cookies_db_has_required_desktop_session(cookies_path: &Path) -> Result<bool, 
     Ok(count >= 2)
 }
 
+/// True when the profile's Claude session cookie exists only in encrypted
+/// form (`encrypted_value`), as Claude Desktop itself writes it, with no
+/// plaintext session cookie next to it.
+#[cfg(any(target_os = "windows", test))]
+fn desktop_profile_session_cookie_is_encrypted(profile_dir: &Path) -> bool {
+    desktop_cookie_path_candidates(profile_dir)
+        .into_iter()
+        .any(|cookies_path| {
+            cookies_path.exists()
+                && matches!(
+                    cookies_db_session_cookie_is_encrypted(&cookies_path),
+                    Ok(true)
+                )
+        })
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn cookies_db_session_cookie_is_encrypted(cookies_path: &Path) -> Result<bool, String> {
+    let conn = open_desktop_cookie_snapshot(cookies_path)?;
+    let (plaintext, encrypted_only): (i64, i64) = conn
+        .query_row(
+            "select \
+               coalesce(sum(case when length(coalesce(value, '')) > 0 then 1 else 0 end), 0), \
+               coalesce(sum(case when length(coalesce(value, '')) = 0 \
+                                  and length(coalesce(encrypted_value, x'')) > 0 then 1 else 0 end), 0) \
+             from cookies \
+             where name in ('sessionKey', 'sessionKeyV2', 'sessionKeyV3') \
+             and (host_key in ('claude.ai','claude.com') or host_key like '%.claude.ai' or host_key like '%.claude.com')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| format!("查询 Claude Cookies 失败: {}", e))?;
+    Ok(plaintext == 0 && encrypted_only > 0)
+}
+
 fn ensure_desktop_profile_logged_in(profile_dir: &Path) -> Result<(), String> {
     if !profile_dir.exists() {
         return Err(format!("Claude profile 不存在: {}", profile_dir.display()));
@@ -938,27 +973,50 @@ fn wait_for_desktop_auth_export_logged_in(
 
 fn wait_for_desktop_web_profile_export(
     profile_dir: &Path,
+    child: &mut std::process::Child,
     timeout: Duration,
+    launched: &mut bool,
 ) -> Result<ClaudeDesktopAuthCookieExport, String> {
     let started_at = Instant::now();
-    let mut last_error = "未读取到 Claude 账号资料".to_string();
+    let status_path = profile_dir.join(CLAUDE_DESKTOP_AUTH_STATUS_FILE);
 
-    while started_at.elapsed() <= timeout {
-        match read_desktop_auth_cookie_export(profile_dir)
+    loop {
+        // The child may publish an export and exit between two polls.
+        let exit = child.try_wait().map_err(|error| error.to_string())?;
+        if exit.is_none() && started_at.elapsed() >= Duration::from_millis(300) {
+            *launched = true;
+        }
+        let error = match read_desktop_auth_cookie_export(profile_dir)
             .and_then(|export| ensure_desktop_auth_export_logged_in(&export).map(|_| export))
         {
-            Ok(export) if export.web_profile.is_some() => return Ok(export),
-            Ok(_) => {
-                last_error = "Claude 登录态已读取，但资料接口未返回数据".to_string();
+            Ok(export) if export.web_profile.is_some() => {
+                *launched = true;
+                return Ok(export);
             }
-            Err(error) => {
-                last_error = error;
+            Ok(_) => "Claude 登录态已读取，但资料接口未返回数据".to_string(),
+            Err(error) => error,
+        };
+        if let Ok(bytes) = fs::read(&status_path) {
+            if let Ok(status) = serde_json::from_slice::<Value>(&bytes) {
+                *launched = true;
+                if status["status"] == "probe_error" {
+                    return Err(status["error"]
+                        .as_str()
+                        .filter(|value| !value.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or(error));
+                }
             }
         }
-        std::thread::sleep(Duration::from_millis(500));
+        if let Some(status) = exit {
+            return Err(format!("Claude 探测进程已退出 ({status})。{error}"));
+        }
+        let remaining = timeout.saturating_sub(started_at.elapsed());
+        if remaining.is_zero() {
+            return Err(error);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(500)));
     }
-
-    Err(last_error)
 }
 
 fn desktop_web_profile_has_usage_error(profile: &Value) -> bool {
@@ -1208,6 +1266,99 @@ fn write_desktop_cookie_probe_file(
     Ok(())
 }
 
+#[cfg(test)]
+mod desktop_probe_wait_tests {
+    use super::*;
+
+    fn command(script: &str) -> std::process::Child {
+        #[cfg(windows)]
+        let mut command = {
+            use std::os::windows::process::CommandExt;
+            let mut command = std::process::Command::new("cmd.exe");
+            command
+                .args(["/D", "/C", script])
+                .creation_flags(0x08000000);
+            command
+        };
+        #[cfg(unix)]
+        let mut command = {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", script]);
+            command
+        };
+        command.spawn().unwrap()
+    }
+
+    #[test]
+    fn desktop_probe_reads_completed_export_after_early_exit() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            desktop_auth_export_path(temp.path()),
+            serde_json::json!({
+                "cookies": [
+                    {"name":"sessionKey","value":"test-session","domain":".claude.ai"},
+                    {"name":"lastActiveOrg","value":"test-org","domain":".claude.ai"}
+                ],
+                "webProfile": { "usage": {} }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut child = command("exit 0");
+        child.wait().unwrap();
+        let mut launched = false;
+        let result = wait_for_desktop_web_profile_export(
+            temp.path(),
+            &mut child,
+            Duration::from_secs(1),
+            &mut launched,
+        );
+        assert!(result.unwrap().web_profile.is_some());
+        assert!(launched);
+    }
+
+    #[test]
+    fn desktop_probe_reports_helper_error_before_poll_timeout() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join(CLAUDE_DESKTOP_AUTH_STATUS_FILE),
+            r#"{"status":"probe_error","error":"probe test failure"}"#,
+        )
+        .unwrap();
+        let script = if cfg!(windows) {
+            "ping -n 10 127.0.0.1 >nul"
+        } else {
+            "exec sleep 10"
+        };
+        let mut child = command(script);
+        let started = Instant::now();
+        let mut launched = false;
+        let result = wait_for_desktop_web_profile_export(
+            temp.path(),
+            &mut child,
+            Duration::from_secs(2),
+            &mut launched,
+        );
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert_eq!(result.unwrap_err(), "probe test failure");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(launched);
+    }
+}
+
+fn close_desktop_web_probe(probe: tempfile::TempDir, exit: std::io::Result<()>) {
+    if let Err(error) = exit {
+        let path = probe.keep();
+        logger::log_warn(&format!(
+            "[Claude Auth] 探测进程未确认退出，保留待清理目录: path={}, error={error}",
+            path.display()
+        ));
+    } else if let Err(error) = probe.close() {
+        logger::log_warn(&format!("[Claude Auth] 清理 Cookie 探测目录失败: {error}"));
+    }
+}
+
 fn probe_desktop_web_profile_with_decrypted_cookies_and_launch_state(
     profile_dir: &Path,
 ) -> (Result<Value, String>, bool) {
@@ -1215,55 +1366,62 @@ fn probe_desktop_web_profile_with_decrypted_cookies_and_launch_state(
         Ok(export) => export,
         Err(error) => return (Err(error), false),
     };
-    let probe_root = match get_desktop_login_root_dir() {
-        Ok(dir) => dir.join(format!("cookie_probe_{}", generate_random_url_token(18))),
+    let probe = match get_desktop_login_root_dir().and_then(|root| {
+        tempfile::Builder::new()
+            .prefix(CLAUDE_COOKIE_PROBE_PREFIX)
+            .tempdir_in(root)
+            .map_err(|error| format!("创建 Claude Cookie 探测目录失败: {error}"))
+    }) {
+        Ok(probe) => probe,
         Err(error) => return (Err(error), false),
     };
-    let user_data_dir = probe_root.join("profile");
+    let user_data_dir = probe.path().join("profile");
     let status_file = user_data_dir.join(CLAUDE_DESKTOP_AUTH_STATUS_FILE);
     let export_file = user_data_dir.join(CLAUDE_DESKTOP_AUTH_EXPORT_FILE);
-    let cookie_file = probe_root.join(CLAUDE_DESKTOP_COOKIE_EXPORT_FILE);
-    if let Err(e) = fs::create_dir_all(&user_data_dir) {
-        return (
-            Err(format!("创建 Claude Cookie 探测目录失败: {}", e)),
-            false,
-        );
-    }
+    let cookie_file = probe.path().join(CLAUDE_DESKTOP_COOKIE_EXPORT_FILE);
     let mut launched_electron = false;
+    let mut exit = Ok(());
     let result = (|| {
+        fs::create_dir(&user_data_dir)
+            .map_err(|error| format!("创建 Claude Cookie 探测 profile 失败: {error}"))?;
         write_desktop_cookie_probe_file(&cookie_file, &cookie_export)?;
-        let helper_pid = launch_platform_desktop_auth_helper_with_args(
+        let mut helper = launch_platform_desktop_auth_helper_with_args_and_progress(
             &user_data_dir,
             &status_file,
             &export_file,
             "cookie_probe",
             &[("--cookie-file", cookie_file.as_path())],
+            None,
         )?;
-        launched_electron = true;
-        let result = wait_for_desktop_web_profile_export(&user_data_dir, Duration::from_secs(24))
-            .and_then(|export| {
-                if let Some(profile) = export.web_profile.as_ref() {
-                    if desktop_web_usage_to_quota(profile).is_some()
-                        || !desktop_web_profile_has_usage_error(profile)
-                    {
-                        persist_desktop_auth_export_to_profile(profile_dir, &export);
-                    }
+        let result = wait_for_desktop_web_profile_export(
+            &user_data_dir,
+            &mut helper.child,
+            Duration::from_secs(24),
+            &mut launched_electron,
+        )
+        .and_then(|export| {
+            if let Some(profile) = export.web_profile.as_ref() {
+                if desktop_web_usage_to_quota(profile).is_some()
+                    || !desktop_web_profile_has_usage_error(profile)
+                {
+                    persist_desktop_auth_export_to_profile(profile_dir, &export);
                 }
-                export
-                    .web_profile
-                    .ok_or_else(|| "Claude 资料接口未返回数据".to_string())
-            });
-        terminate_desktop_auth_helper(Some(helper_pid));
+            }
+            export
+                .web_profile
+                .ok_or_else(|| "Claude 资料接口未返回数据".to_string())
+        });
+        exit = helper.stop_probe();
         result
     })();
-    let _ = remove_path_if_exists(&probe_root);
+    close_desktop_web_probe(probe, exit);
     (result, launched_electron)
 }
 
 fn stage_desktop_web_probe(profile_dir: &Path) -> Result<tempfile::TempDir, String> {
     let staged = tempfile::Builder::new()
-        .prefix("cockpit-claude-probe-")
-        .tempdir()
+        .prefix(CLAUDE_COOKIE_PROBE_PREFIX)
+        .tempdir_in(get_desktop_login_root_dir()?)
         .map_err(|error| format!("创建 Claude 探测目录失败: {error}"))?;
     for relative in ["Local State", "Preferences", "Default/Preferences"] {
         let source = profile_dir.join(relative);
@@ -1296,6 +1454,18 @@ fn probe_desktop_web_profile_with_launch_state(profile_dir: &Path) -> (Result<Va
     if let Err(error) = ensure_desktop_profile_logged_in(profile_dir) {
         return (Err(error), false);
     }
+    // The Electron runtime Cockpit downloads stores cookies unencrypted, and on
+    // Windows it deletes the encrypted rows it cannot read when it starts. A
+    // staged copy of a profile whose session cookie Claude Desktop encrypted
+    // therefore never signs in, and the probe only gives up after its full
+    // timeout. Go straight to the decrypted-cookie probe instead.
+    #[cfg(target_os = "windows")]
+    if desktop_profile_session_cookie_is_encrypted(profile_dir) {
+        logger::log_info(
+            "[Claude Auth] 快照中的会话 Cookie 已加密，跳过复制 profile 探测，直接使用解密 Cookie 探测",
+        );
+        return probe_desktop_web_profile_with_decrypted_cookies_and_launch_state(profile_dir);
+    }
     let mut launched_electron = false;
     let result = (|| {
         // Chromium may refresh or replace cookies on startup. Keep its writes and
@@ -1303,23 +1473,34 @@ fn probe_desktop_web_profile_with_launch_state(profile_dir: &Path) -> (Result<Va
         let staged = stage_desktop_web_probe(profile_dir)?;
         let status_file = staged.path().join(CLAUDE_DESKTOP_AUTH_STATUS_FILE);
         let export_file = desktop_auth_export_path(staged.path());
-        let helper_pid =
-            launch_platform_desktop_auth_helper(staged.path(), &status_file, &export_file, "probe")?;
-        launched_electron = true;
-        let result = wait_for_desktop_web_profile_export(staged.path(), Duration::from_secs(18))
-            .and_then(|export| {
-                if let Some(profile) = export.web_profile.as_ref() {
-                    if desktop_web_usage_to_quota(profile).is_some()
-                        || !desktop_web_profile_has_usage_error(profile)
-                    {
-                        persist_desktop_auth_export_to_profile(profile_dir, &export);
-                    }
+        let mut helper = launch_platform_desktop_auth_helper_with_args_and_progress(
+            staged.path(),
+            &status_file,
+            &export_file,
+            "probe",
+            &[],
+            None,
+        )?;
+        let result = wait_for_desktop_web_profile_export(
+            staged.path(),
+            &mut helper.child,
+            Duration::from_secs(18),
+            &mut launched_electron,
+        )
+        .and_then(|export| {
+            if let Some(profile) = export.web_profile.as_ref() {
+                if desktop_web_usage_to_quota(profile).is_some()
+                    || !desktop_web_profile_has_usage_error(profile)
+                {
+                    persist_desktop_auth_export_to_profile(profile_dir, &export);
                 }
-                export
-                    .web_profile
-                    .ok_or_else(|| "Claude 资料接口未返回数据".to_string())
-            });
-        terminate_desktop_auth_helper(Some(helper_pid));
+            }
+            export
+                .web_profile
+                .ok_or_else(|| "Claude 资料接口未返回数据".to_string())
+        });
+        let exit = helper.stop_probe();
+        close_desktop_web_probe(staged, exit);
         result
     })();
     match result {
@@ -1570,11 +1751,11 @@ async fn fetch_desktop_web_profile_with_cookies(
         .await;
 
         let org_base = format!("https://claude.ai/api/organizations/{}", encoded_org);
-        let mut usage_headers = org_headers.clone();
-        usage_headers.insert(
-            "referer",
-            HeaderValue::from_static("https://claude.ai/settings/usage"),
-        );
+        // Keep the default `https://claude.ai/` referer. Cloudflare challenges
+        // these organization endpoints when a non-browser client claims to come
+        // from https://claude.ai/settings/usage, which forced every usage refresh
+        // onto the hidden Electron probe.
+        let usage_headers = org_headers.clone();
         fetch_desktop_web_profile_endpoint(
             &client,
             cookies,
@@ -2300,9 +2481,7 @@ pub fn restore_desktop_account_to_profile(
     restore_desktop_profile_snapshot(&snapshot_dir, target_dir, account.account_uuid.as_deref())?;
     remove_desktop_gateway_profile_config(target_dir)?;
 
-    let mut updated = account.clone();
-    updated.last_used = now_ts_ms();
-    save_account_and_index(updated)?;
+    record_claude_last_used(account_id, account);
     Ok(())
 }
 
@@ -2320,14 +2499,24 @@ pub fn restore_desktop_gateway_account_to_profile(
     }
     write_desktop_gateway_profile(&account, target_dir)?;
 
-    let mut updated = account.clone();
-    updated.last_used = now_ts_ms();
-    save_account_and_index(updated)?;
+    record_claude_last_used(account_id, account);
     Ok(())
 }
 
+fn desktop_profile_has_snapshot_items(target_dir: &Path) -> Result<bool, String> {
+    for item in CLAUDE_DESKTOP_PROFILE_ITEMS {
+        let path = target_dir.join(item);
+        if path.try_exists().map_err(|error| {
+            format!("检查 Claude 登录态文件失败({}): {error}", path.display())
+        })? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn backup_current_desktop_profile(target_dir: &Path) -> Result<Option<PathBuf>, String> {
-    if !target_dir.exists() {
+    if !desktop_profile_has_snapshot_items(target_dir)? {
         return Ok(None);
     }
     ensure_desktop_profile_ready_for_backup(target_dir)?;
@@ -2406,9 +2595,9 @@ fn restore_verified_outgoing_desktop_snapshot(
     Ok(true)
 }
 
-#[cfg(target_os = "macos")]
-fn desktop_login_snapshot_revision(profile_dir: &Path) -> Result<Vec<Option<[u8; 32]>>, String> {
-    let files = desktop_cookie_path_candidates(profile_dir)
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn desktop_login_snapshot_files(profile_dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    desktop_cookie_path_candidates(profile_dir)
         .into_iter()
         .flat_map(|path| {
             ["", "-wal", "-journal"].map(|suffix| {
@@ -2417,8 +2606,16 @@ fn desktop_login_snapshot_revision(profile_dir: &Path) -> Result<Vec<Option<[u8;
                 PathBuf::from(name)
             })
         })
-        .chain(std::iter::once(desktop_auth_export_path(profile_dir)));
-    files
+        .chain([
+            desktop_auth_export_path(profile_dir),
+            profile_dir.join("Local State"),
+            profile_dir.join("config.json"),
+        ])
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn desktop_login_snapshot_revision(profile_dir: &Path) -> Result<Vec<Option<[u8; 32]>>, String> {
+    desktop_login_snapshot_files(profile_dir)
         .map(|path| {
             let mut file = match File::open(&path) {
                 Ok(file) => file,
@@ -2433,21 +2630,21 @@ fn desktop_login_snapshot_revision(profile_dir: &Path) -> Result<Vec<Option<[u8;
         .collect()
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn outgoing_default_desktop_account() -> Result<Option<ClaudeAccount>, String> {
+    let id =
+        crate::modules::provider_current_state::get_current_account_id("claude_desktop_account")?;
+    Ok(id.and_then(|id| load_account(&id)).filter(|account| {
+        account.auth_mode == ClaudeAuthMode::DesktopOAuth && account.desktop_profile_dir.is_some()
+    }))
+}
+
 #[cfg(target_os = "macos")]
 fn write_back_default_desktop_login(
     target_dir: &Path,
     existing_backup: Option<&Path>,
 ) -> Result<(), String> {
-    let platform = "claude_desktop_account";
-    let Some(id) = crate::modules::provider_current_state::get_current_account_id(platform)? else {
-        return Ok(());
-    };
-    let Some(account) =
-        load_account(&id).filter(|account| account.auth_mode == ClaudeAuthMode::DesktopOAuth)
-    else {
-        return Ok(());
-    };
-    let Some(snapshot) = account.desktop_profile_dir.as_deref().map(Path::new) else {
+    let Some(account) = outgoing_default_desktop_account()? else {
         return Ok(());
     };
     let new_backup;
@@ -2460,10 +2657,142 @@ fn write_back_default_desktop_login(
         };
         backup
     };
+    write_back_outgoing_desktop_login(&account, backup, || {
+        let current = crate::modules::provider_current_state::get_current_account_id(
+            "claude_desktop_account",
+        )?;
+        Ok(current.as_deref() == Some(account.id.as_str()))
+    })
+}
+
+#[cfg(target_os = "windows")]
+type DesktopLoginFileMetadata = Vec<Option<(u64, std::time::SystemTime)>>;
+
+#[cfg(target_os = "windows")]
+fn desktop_login_file_metadata(profile_dir: &Path) -> Result<DesktopLoginFileMetadata, String> {
+    desktop_login_snapshot_files(profile_dir)
+        .map(|path| match fs::metadata(path) {
+            Ok(metadata) => metadata
+                .modified()
+                .map(|modified| Some((metadata.len(), modified))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        })
+        .collect::<Result<_, _>>()
+        .map_err(|error| format!("读取 Claude 登录态快照失败: {error}"))
+}
+
+#[cfg(target_os = "windows")]
+struct WindowsDesktopLoginWriteBack {
+    account: ClaudeAccount,
+    backup: PathBuf,
+    snapshot_metadata: DesktopLoginFileMetadata,
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct WindowsDesktopLoginWriteBackQueue {
+    pending: std::collections::VecDeque<WindowsDesktopLoginWriteBack>,
+    running: bool,
+}
+
+#[cfg(target_os = "windows")]
+static WINDOWS_DESKTOP_LOGIN_WRITE_BACK: std::sync::LazyLock<
+    Mutex<WindowsDesktopLoginWriteBackQueue>,
+> =
+    std::sync::LazyLock::new(|| Mutex::new(WindowsDesktopLoginWriteBackQueue::default()));
+
+#[cfg(target_os = "windows")]
+fn queue_windows_desktop_login_write_back(
+    target_dir: &Path,
+    backup: Option<PathBuf>,
+) -> Result<(), String> {
+    let Some(account) = outgoing_default_desktop_account()? else {
+        return Ok(());
+    };
+    let Some(snapshot) = account.desktop_profile_dir.as_deref() else {
+        return Ok(());
+    };
+    let snapshot_metadata = desktop_login_file_metadata(Path::new(snapshot))?;
+    let backup = match backup {
+        Some(backup) => backup,
+        None => {
+            let Some(backup) = backup_current_desktop_profile(target_dir)? else {
+                return Ok(());
+            };
+            backup
+        }
+    };
+    let mut queue = WINDOWS_DESKTOP_LOGIN_WRITE_BACK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    queue.pending.retain(|job| job.account.id != account.id);
+    queue.pending.push_back(WindowsDesktopLoginWriteBack {
+        account,
+        backup,
+        snapshot_metadata,
+    });
+    if !queue.running {
+        queue.running = true;
+        tauri::async_runtime::spawn_blocking(run_windows_desktop_login_write_back);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_desktop_login_write_back() {
+    loop {
+        let job = {
+            let mut queue = WINDOWS_DESKTOP_LOGIN_WRITE_BACK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(job) = queue.pending.pop_front() else {
+                queue.running = false;
+                return;
+            };
+            job
+        };
+        let account_id = &job.account.id;
+        if let Err(error) = write_back_outgoing_desktop_login(&job.account, &job.backup, || {
+            let newer_pending = WINDOWS_DESKTOP_LOGIN_WRITE_BACK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending
+                .iter()
+                .any(|pending| &pending.account.id == account_id);
+            let Some(snapshot) = job.account.desktop_profile_dir.as_deref() else {
+                return Ok(false);
+            };
+            Ok(!newer_pending
+                && desktop_login_file_metadata(Path::new(snapshot))? == job.snapshot_metadata)
+        }) {
+            logger::log_warn(&format!(
+                "[Claude Switch] 回写原账号登录态失败，已保留切换前备份: account_id={account_id}, error={error}"
+            ));
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn write_back_outgoing_desktop_login(
+    account: &ClaudeAccount,
+    backup: &Path,
+    capture_is_current: impl FnOnce() -> Result<bool, String>,
+) -> Result<(), String> {
+    let id = &account.id;
+    let Some(snapshot) = account.desktop_profile_dir.as_deref().map(Path::new) else {
+        return Ok(());
+    };
     if !desktop_profile_has_valid_cookies(backup) {
         return Ok(());
     }
     let outgoing = read_decrypted_desktop_cookie_export(backup)?;
+    let saved_revision = desktop_login_snapshot_revision(snapshot)?;
+    #[cfg(target_os = "windows")]
+    if desktop_login_snapshot_revision(backup)? == saved_revision {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
     let auth_keys = |export: &ClaudeDesktopAuthCookieExport| {
         export
             .cookies
@@ -2479,7 +2808,7 @@ fn write_back_default_desktop_login(
             })
             .collect::<BTreeSet<_>>()
     };
-    let saved_revision = desktop_login_snapshot_revision(snapshot)?;
+    #[cfg(target_os = "macos")]
     if read_desktop_cookie_export_for_silent_refresh(snapshot)
         .is_ok_and(|saved| auth_keys(&saved) == auth_keys(&outgoing))
     {
@@ -2507,15 +2836,17 @@ fn write_back_default_desktop_login(
         .await
         .map_err(|_| "Claude 未能确认当前登录态的账号归属".to_string())
     })?;
-    if restore_verified_outgoing_desktop_snapshot(&account, backup, snapshot, &profile, || {
-        if crate::modules::provider_current_state::get_current_account_id(platform)?.as_deref()
-            != Some(id.as_str())
-            || load_account(&id).is_none_or(|current| {
-                current.auth_mode != ClaudeAuthMode::DesktopOAuth
-                    || current.desktop_profile_dir != account.desktop_profile_dir
-                    || normalized_account_uuid(&current) != normalized_account_uuid(&account)
-                    || normalized_account_email(&current) != normalized_account_email(&account)
-            })
+    #[cfg(target_os = "windows")]
+    let _switch_guard = CLAUDE_DESKTOP_SWITCH_LOCK
+        .lock()
+        .map_err(|_| "无法获取 Claude Desktop 切换锁".to_string())?;
+    if restore_verified_outgoing_desktop_snapshot(account, backup, snapshot, &profile, || {
+        if load_account(id).is_none_or(|current| {
+            current.auth_mode != ClaudeAuthMode::DesktopOAuth
+                || current.desktop_profile_dir != account.desktop_profile_dir
+                || normalized_account_uuid(&current) != normalized_account_uuid(account)
+                || normalized_account_email(&current) != normalized_account_email(account)
+        }) || !capture_is_current()?
         {
             return Ok(false);
         }
@@ -2526,7 +2857,7 @@ fn write_back_default_desktop_login(
         ));
     } else {
         logger::log_warn(&format!(
-            "[Claude Switch] 无法确认活动账号或快照已更新，已保留切换前备份: account_id={id}"
+            "[Claude Switch] 无法确认原账号归属或快照已更新，已保留切换前备份: account_id={id}"
         ));
     }
     Ok(())
@@ -2942,9 +3273,15 @@ fn download_electron_runtime_zip(
     }
     let total_bytes = response.content_length();
 
-    let temp_path = zip_path.with_extension("zip.part");
-    let mut temp_file = File::create(&temp_path)
-        .map_err(|e| format!("创建 Electron runtime 临时文件失败: {}", e))?;
+    let download_dir = zip_path
+        .parent()
+        .ok_or_else(|| "无法定位 Electron runtime 下载目录".to_string())?;
+    let (mut temp_file, temp_path) = tempfile::Builder::new()
+        .prefix(".electron-download.")
+        .suffix(".part")
+        .tempfile_in(download_dir)
+        .map_err(|error| format!("创建 Electron runtime 临时文件失败: {error}"))?
+        .into_parts();
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 1024 * 256];
     let mut downloaded: u64 = 0;
@@ -3005,18 +3342,15 @@ fn download_electron_runtime_zip(
     );
     let actual = hex_encode(&hasher.finalize());
     if !actual.eq_ignore_ascii_case(asset.sha256) {
-        let _ = fs::remove_file(&temp_path);
         return Err(format!(
             "Electron runtime 校验失败: expected={}, actual={}",
             asset.sha256, actual
         ));
     }
 
-    if zip_path.exists() {
-        let _ = fs::remove_file(zip_path);
-    }
-    fs::rename(&temp_path, zip_path)
-        .map_err(|e| format!("保存 Electron runtime 缓存失败: {}", e))?;
+    temp_path
+        .persist(zip_path)
+        .map_err(|error| format!("保存 Electron runtime 缓存失败: {error}"))?;
     logger::log_info(&format!(
         "[Claude Auth] Electron runtime 下载完成: path={}, bytes={}",
         zip_path.display(),
@@ -3054,25 +3388,30 @@ fn extract_electron_runtime_zip(
         .parent()
         .ok_or_else(|| format!("无法定位 Electron runtime 目录: {}", runtime_dir.display()))?;
     fs::create_dir_all(parent).map_err(|e| format!("创建 Electron runtime 目录失败: {}", e))?;
-    let staging_dir = parent.join(format!(
-        ".{}.extracting.{}",
-        asset.platform_key,
-        std::process::id()
-    ));
-    let _ = remove_path_if_exists(&staging_dir);
-    fs::create_dir_all(&staging_dir)
-        .map_err(|e| format!("创建 Electron runtime 解压目录失败: {}", e))?;
+    let staging = tempfile::Builder::new()
+        .prefix(&format!(".{}.extracting.", asset.platform_key))
+        .tempdir_in(parent)
+        .map_err(|error| format!("创建 Electron runtime 解压目录失败: {error}"))?;
+    let staging_dir = staging.path();
 
-    let archive_file =
-        File::open(zip_path).map_err(|e| format!("打开 Electron runtime 压缩包失败: {}", e))?;
+    let archive_file = match File::open(zip_path) {
+        Ok(file) => file,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && missing_electron_runtime_file(asset, runtime_dir).is_none() =>
+        {
+            // Another Cockpit process finished installing and removed the archive.
+            return Ok(());
+        }
+        Err(error) => return Err(format!("打开 Electron runtime 压缩包失败: {error}")),
+    };
     let mut archive = zip::ZipArchive::new(archive_file)
         .map_err(|e| format!("解析 Electron runtime 压缩包失败: {}", e))?;
     archive
-        .extract(&staging_dir)
+        .extract(staging_dir)
         .map_err(|e| format!("解压 Electron runtime 失败: {}", e))?;
 
-    if let Some(missing) = missing_electron_runtime_file(asset, &staging_dir) {
-        let _ = remove_path_if_exists(&staging_dir);
+    if let Some(missing) = missing_electron_runtime_file(asset, staging_dir) {
         return Err(format!(
             "Electron runtime 解压后缺少组件: {}",
             missing.display()
@@ -3087,10 +3426,16 @@ fn extract_electron_runtime_zip(
     }
 
     if runtime_dir.exists() {
+        if missing_electron_runtime_file(asset, runtime_dir).is_none() {
+            return Ok(());
+        }
         remove_path_if_exists(runtime_dir)?;
     }
-    fs::rename(&staging_dir, runtime_dir)
-        .map_err(|e| format!("保存 Electron runtime 解压目录失败: {}", e))?;
+    if let Err(error) = fs::rename(staging_dir, runtime_dir) {
+        if missing_electron_runtime_file(asset, runtime_dir).is_some() {
+            return Err(format!("保存 Electron runtime 解压目录失败: {error}"));
+        }
+    }
     emit_desktop_login_progress(progress, "runtime-ready", Some(86.0), None, None);
     Ok(())
 }
@@ -3113,7 +3458,9 @@ fn ensure_electron_runtime_in_root(
 ) -> Result<PathBuf, String> {
     let runtime_dir = root.join(asset.platform_key);
     let executable = runtime_dir.join(asset.executable_relative);
+    let zip_path = root.join(asset.file_name);
     if missing_electron_runtime_file(asset, &runtime_dir).is_none() {
+        remove_installed_electron_archive(&zip_path);
         logger::log_info(&format!(
             "[Claude Auth] 使用已缓存 Electron runtime: {}",
             executable.display()
@@ -3122,9 +3469,9 @@ fn ensure_electron_runtime_in_root(
         return Ok(executable);
     }
 
-    let zip_path = root.join(asset.file_name);
     download_electron_runtime_zip(asset, &zip_path, progress)?;
     extract_electron_runtime_zip(asset, &zip_path, &runtime_dir, progress)?;
+    remove_installed_electron_archive(&zip_path);
     logger::log_info(&format!(
         "[Claude Auth] Electron runtime 已准备: {}",
         executable.display()
@@ -3225,4 +3572,108 @@ fn electron_node_modules_executable_candidates(root: &Path) -> Vec<PathBuf> {
     }
 
     candidates
+}
+
+#[cfg(test)]
+mod desktop_switch_tests {
+    use super::*;
+
+    #[test]
+    fn empty_or_unrelated_profile_does_not_require_a_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("Claude");
+        assert!(backup_current_desktop_profile(&target).unwrap().is_none());
+        fs::create_dir(&target).unwrap();
+        assert!(backup_current_desktop_profile(&target).unwrap().is_none());
+        fs::write(target.join("debug.log"), b"log").unwrap();
+        assert!(backup_current_desktop_profile(&target).unwrap().is_none());
+        fs::write(target.join("config.json"), b"{}").unwrap();
+        assert!(desktop_profile_has_snapshot_items(&target).unwrap());
+        fs::remove_file(target.join("config.json")).unwrap();
+        fs::create_dir(target.join("Network")).unwrap();
+        assert!(desktop_profile_has_snapshot_items(&target).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_snapshot_item_is_not_treated_as_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let cookie = temp.path().join("Cookies");
+        std::os::unix::fs::symlink("Cookies", &cookie).unwrap();
+        assert!(backup_current_desktop_profile(temp.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_must_report_success_for_a_bundle_launch() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = |code| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: vec![],
+            stderr: b"LaunchServices error".to_vec(),
+        };
+        assert!(check_claude_open_result(output(0)).is_ok());
+        assert!(check_claude_open_result(output(1)).unwrap_err().contains("LaunchServices error"));
+    }
+}
+
+#[cfg(test)]
+mod desktop_session_cookie_encryption_tests {
+    use super::*;
+
+    fn profile_with_cookies(rows: &[(&str, &str, &str, &[u8])]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = default_desktop_cookies_path(dir.path());
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let db = Connection::open(db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE cookies(name TEXT, host_key TEXT, value TEXT, encrypted_value BLOB);",
+        )
+        .unwrap();
+        for (name, host, value, encrypted) in rows {
+            db.execute(
+                "INSERT INTO cookies VALUES (?1, ?2, ?3, ?4)",
+                params![name, host, value, encrypted],
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn detects_a_session_cookie_stored_only_encrypted() {
+        let profile = profile_with_cookies(&[
+            ("sessionKey", ".claude.ai", "", b"v10-ciphertext"),
+            ("lastActiveOrg", ".claude.ai", "", b"v10-ciphertext"),
+        ]);
+        assert!(desktop_profile_session_cookie_is_encrypted(profile.path()));
+    }
+
+    #[test]
+    fn keeps_the_staged_probe_when_a_plaintext_session_cookie_exists() {
+        let plaintext = profile_with_cookies(&[
+            ("sessionKey", ".claude.ai", "sk-plain", b""),
+            ("lastActiveOrg", ".claude.ai", "org", b""),
+        ]);
+        assert!(!desktop_profile_session_cookie_is_encrypted(
+            plaintext.path()
+        ));
+
+        let mixed = profile_with_cookies(&[
+            ("sessionKey", ".claude.ai", "sk-plain", b""),
+            ("sessionKeyV3", ".claude.ai", "", b"v10-ciphertext"),
+        ]);
+        assert!(!desktop_profile_session_cookie_is_encrypted(mixed.path()));
+    }
+
+    #[test]
+    fn ignores_other_sites_and_missing_cookie_stores() {
+        let other_site = profile_with_cookies(&[("sessionKey", "notclaude.ai", "", b"v10")]);
+        assert!(!desktop_profile_session_cookie_is_encrypted(
+            other_site.path()
+        ));
+
+        let empty = tempfile::tempdir().unwrap();
+        assert!(!desktop_profile_session_cookie_is_encrypted(empty.path()));
+    }
 }

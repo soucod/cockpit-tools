@@ -54,20 +54,24 @@ pub async fn t3code_get_instance_defaults() -> Result<modules::instance::Instanc
 
 #[tauri::command]
 pub async fn t3code_list_instances() -> Result<Vec<InstanceProfileView>, String> {
-    let store = modules::t3code_instance::load_instance_store()?;
-    let mut values: Vec<InstanceProfileView> = store
-        .instances
-        .into_iter()
-        .map(|profile| {
-            let pid = modules::t3code_instance::resolve_pid(
-                Some(Path::new(&profile.user_data_dir)),
-                profile.last_pid,
-            );
-            to_view(profile, pid)
-        })
-        .collect();
-    values.push(default_view()?);
-    Ok(values)
+    tokio::task::spawn_blocking(|| {
+        let store = modules::t3code_instance::load_instance_store()?;
+        let mut values: Vec<InstanceProfileView> = store
+            .instances
+            .into_iter()
+            .map(|profile| {
+                let pid = modules::t3code_instance::resolve_pid(
+                    Some(Path::new(&profile.user_data_dir)),
+                    profile.last_pid,
+                );
+                to_view(profile, pid)
+            })
+            .collect();
+        values.push(default_view()?);
+        Ok(values)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -151,6 +155,7 @@ pub async fn t3code_delete_instance(instance_id: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn t3code_start_instance(instance_id: String) -> Result<InstanceProfileView, String> {
+    let _launch = modules::t3code_provider_bindings::reserve_t3_launch(&instance_id).await?;
     let stop_id = instance_id.clone();
     tokio::task::spawn_blocking(move || stop_and_inject_before_start(&stop_id))
         .await

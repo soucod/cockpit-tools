@@ -1,19 +1,21 @@
+import '../../styles/pages/antigravity-token-usage.css';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { BarChart3, ChartNoAxesCombined, RefreshCw } from 'lucide-react';
 import { SingleSelectFilterDropdown } from '../SingleSelectFilterDropdown';
 import {
-  getSavedAntigravityUsageRange,
   hasRecentAntigravityTokenSync,
   peekCachedAntigravitySummaryByPreset,
+  readCachedAntigravityUsageOverview,
   queryAntigravityTokenUsage,
   syncAntigravityTokenUsage,
   useAntigravityUsageRange,
 } from '../../services/antigravityTokenUsageService';
 import type {
   AntigravityUsageRangePreset,
-  DashboardBundleResponse,
+  KpiSummary,
 } from '../../types/antigravityTokenUsage';
+import { formatAntigravityCacheHitRate } from '../../utils/antigravityUsageMetrics';
 import {
   SESSION_USAGE_SUMMARY_PENDING,
   formatSessionUsageCount,
@@ -36,88 +38,89 @@ export function AntigravityTokenUsageSummary({
   const { t, i18n } = useTranslation();
   const lang = i18n.resolvedLanguage || i18n.language || 'en';
   const [range, setRange] = useAntigravityUsageRange();
-  const [bundle, setBundle] = useState<DashboardBundleResponse | null>(() =>
-    peekCachedAntigravitySummaryByPreset(getSavedAntigravityUsageRange()),
-  );
-  const [syncing, setSyncing] = useState(false);
-  const [initialLoaded, setInitialLoaded] = useState<boolean>(
-    () => peekCachedAntigravitySummaryByPreset(getSavedAntigravityUsageRange()) !== null,
-  );
+  const [snapshot, setSnapshot] = useState<{
+    range: AntigravityUsageRangePreset;
+    kpi: KpiSummary | null;
+  } | null>(null);
+  const [syncingRange, setSyncingRange] = useState<AntigravityUsageRangePreset | null>(null);
+  const [failure, setFailure] = useState<{
+    range: AntigravityUsageRangePreset;
+    refreshed: boolean;
+    detail: string;
+  } | null>(null);
   const reqSeqRef = useRef(0);
   const didMountCheckRef = useRef(false);
 
   const loadForRange = useCallback(
     async (targetRange: AntigravityUsageRangePreset, forceSync: boolean) => {
       const seq = ++reqSeqRef.current;
+      setFailure(null);
       const memHit = peekCachedAntigravitySummaryByPreset(targetRange);
       if (memHit) {
-        setBundle(memHit);
-        setInitialLoaded(true);
+        setSnapshot({ range: targetRange, kpi: memHit.summary.kpi });
       }
+      setSyncingRange(forceSync ? targetRange : null);
 
-      if (forceSync) {
-        setSyncing(true);
-        try {
-          const synced = await syncAntigravityTokenUsage(false, {
-            preset: targetRange,
-            pageSize: 1,
-          });
-          if (seq === reqSeqRef.current) {
-            setBundle(synced);
-            setInitialLoaded(true);
-          }
-        } catch {
-          if (seq === reqSeqRef.current) {
-            setInitialLoaded(true);
-          }
-        } finally {
-          if (seq === reqSeqRef.current) {
-            setSyncing(false);
-          }
-        }
-        return;
-      }
-
+      let refreshed = forceSync;
+      const query = { preset: targetRange, pageSize: 1 };
       try {
-        const fastResult = await queryAntigravityTokenUsage({
-          preset: targetRange,
-          pageSize: 1,
-        });
-        if (seq === reqSeqRef.current) {
-          setBundle(fastResult);
-          setInitialLoaded(true);
+        if (!memHit && !forceSync) {
+          const cached = await readCachedAntigravityUsageOverview(targetRange).catch(() => null);
+          if (seq !== reqSeqRef.current) return { seq, refreshed };
+          if (cached) {
+            setSnapshot({ range: targetRange, kpi: cached });
+            setSyncingRange(targetRange);
+            refreshed = true;
+          }
         }
-      } catch {
+        const result = refreshed
+          ? await syncAntigravityTokenUsage(false, query)
+          : await queryAntigravityTokenUsage(query);
         if (seq === reqSeqRef.current) {
-          setInitialLoaded(true);
+          setSnapshot({ range: targetRange, kpi: result.summary.kpi });
+        }
+      } catch (error) {
+        if (seq === reqSeqRef.current) {
+          setFailure({ range: targetRange, refreshed, detail: String(error) });
+          setSnapshot((previous) => previous?.range === targetRange
+            ? previous
+            : { range: targetRange, kpi: null });
+        }
+      } finally {
+        if (refreshed && seq === reqSeqRef.current) {
+          setSyncingRange(null);
         }
       }
+      return { seq, refreshed };
     },
     [],
   );
 
   useEffect(() => {
-    const isInitial = !didMountCheckRef.current;
-    didMountCheckRef.current = true;
-    const needsFreshSync = isInitial && !hasRecentAntigravityTokenSync(4_000);
-    if (needsFreshSync) {
-      // Render cached backend snapshot first (near-instant when warm), then refresh incrementally if stale.
-      void (async () => {
-        await loadForRange(range, false);
-        if (!hasRecentAntigravityTokenSync(4_000)) {
-          await loadForRange(range, true);
-        }
-      })();
-    } else {
-      void loadForRange(range, false);
-    }
+    void loadForRange(range, false).then(({ seq, refreshed }) => {
+      if (seq !== reqSeqRef.current || didMountCheckRef.current) return;
+      didMountCheckRef.current = true;
+      if (!refreshed && !hasRecentAntigravityTokenSync(4_000)) void loadForRange(range, true);
+    });
+    return () => {
+      reqSeqRef.current++;
+    };
   }, [loadForRange, range]);
 
-  const kpi = bundle?.summary.kpi;
+  const currentSnapshot = snapshot?.range === range ? snapshot : null;
+  const kpi = currentSnapshot
+    ? currentSnapshot.kpi
+    : peekCachedAntigravitySummaryByPreset(range)?.summary.kpi;
+  const initialLoaded = currentSnapshot !== null || kpi != null;
+  const syncing = syncingRange === range;
   const exact = kpi?.exact;
   const cacheTotal =
     (exact?.cacheReadTokens ?? 0) + (exact?.cacheWriteTokens ?? 0);
-  const ready = bundle !== null;
+  const ready = kpi != null;
+  const failureHint = failure?.range === range ? t(
+    failure.refreshed ? 'antigravityTokenUsage.errors.syncFailed' : 'antigravityTokenUsage.errors.loadFailed',
+    { error: failure.detail },
+  ) : undefined;
 
   const metrics = useMemo(
     () => [
@@ -161,6 +164,16 @@ export function AntigravityTokenUsageSummary({
           ? formatSessionUsageTokensShort(cacheTotal, lang)
           : SESSION_USAGE_SUMMARY_PENDING,
         exactTitle: ready ? formatSessionUsageCount(cacheTotal) : undefined,
+        className: '',
+      },
+      {
+        key: 'cache-hit-rate',
+        label: t('antigravityTokenUsage.activity.cacheHit', 'Cache hit rate'),
+        value: formatAntigravityCacheHitRate(exact, lang),
+        exactTitle: t(
+          'antigravityTokenUsage.activity.cacheFormula',
+          'Cache read ÷ (uncached input + cache write + cache read), using reported tokens.',
+        ),
         className: '',
       },
       {
@@ -241,6 +254,10 @@ export function AntigravityTokenUsageSummary({
               {!initialLoaded
                 ? t('antigravityTokenUsage.summary.scanning', 'Scanning…')
                 : t('antigravityTokenUsage.summary.updating', 'Updating…')}
+            </span>
+          ) : failureHint ? (
+            <span className="ag-token-summary__status" title={failureHint} aria-label={failureHint} role="alert">
+              {t('common.failed')}
             </span>
           ) : null}
         </div>

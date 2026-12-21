@@ -1,6 +1,5 @@
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -13,48 +12,57 @@ use tokio::{
 
 use super::{await_with_cancel, WakeupResponse};
 use crate::modules::{
-    account, antigravity_proxy, oauth, t3code_account, t3code_instance,
+    account, antigravity_background, antigravity_proxy, t3code_account, t3code_instance,
     t3code_provider_bindings::{
         antigravity_identity::{observed_identity, FORCE_PROFILE_TOKEN},
         launch_paths::managed_antigravity_runtime,
-        write_antigravity_acp_profile,
     },
 };
 
 const CLI_UNAVAILABLE: &str = "WAKEUP_ACP_CLI_UNAVAILABLE";
+const CLI_PROBE_TIMEOUT: &str = "WAKEUP_ACP_PROBE_TIMEOUT";
 const AUTH_REQUIRED: &str = "WAKEUP_ACP_AUTH_REQUIRED";
 const TIMEOUT: &str = "WAKEUP_ACP_TIMEOUT";
 const INVALID_REPLY: &str = "WAKEUP_ACP_NO_REPLY";
 const INTERACTIVE: &str = "WAKEUP_ACP_INTERACTIVE";
 const PROCESS_FAILED: &str = "WAKEUP_ACP_PROCESS_FAILED";
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_REPLY_BYTES: usize = 128 * 1024;
 static RUN_SLOTS: Semaphore = Semaphore::const_new(3);
 
-fn command(binary: &Path) -> Command {
-    let mut command = Command::new(binary);
+fn configure_acp_command(command: &mut Command) {
     command
         .arg("acp")
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
-    #[cfg(windows)]
-    command.creation_flags(0x08000000);
-    command
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
 }
 
-async fn supports_acp(binary: &Path) -> bool {
-    let probe = command(binary)
-        .arg("--help")
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .output();
-    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(3), probe).await else {
-        return false;
+enum AcpSupport {
+    Supported,
+    Unavailable,
+    TimedOut,
+}
+
+async fn probe_acp_support(binary: &Path) -> AcpSupport {
+    let Ok(mut command) = antigravity_background::command(binary) else {
+        return AcpSupport::Unavailable;
+    };
+    configure_acp_command(&mut command);
+    command.arg("--help");
+    let probe = async {
+        antigravity_background::spawn(command, antigravity_background::Input::Null)
+            .await?
+            .wait_with_output()
+            .await
+    };
+    let output = match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(_)) => return AcpSupport::Unavailable,
+        Err(_) => return AcpSupport::TimedOut,
     };
     // agy can print help to stderr when its output is piped.
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    output.status.success()
+    let supported = output.status.success()
         && [
             "--gemini-dir",
             "--app-data-dir",
@@ -62,7 +70,12 @@ async fn supports_acp(binary: &Path) -> bool {
             "--sandbox",
         ]
         .iter()
-        .all(|flag| stdout.contains(flag) || stderr.contains(flag))
+        .all(|flag| stdout.contains(flag) || stderr.contains(flag));
+    if supported {
+        AcpSupport::Supported
+    } else {
+        AcpSupport::Unavailable
+    }
 }
 
 pub(super) async fn resolve_binary() -> Result<PathBuf, String> {
@@ -90,12 +103,27 @@ pub(super) async fn resolve_binary() -> Result<PathBuf, String> {
     .map_err(|error| error.to_string())?;
 
     let managed = managed.filter(|path| Some(path) != installed.as_ref());
-    for binary in installed.into_iter().chain(managed) {
-        if supports_acp(&binary).await {
-            return Ok(binary);
+    resolve_candidates(installed.into_iter().chain(managed)).await
+}
+
+async fn resolve_candidates(
+    candidates: impl IntoIterator<Item = PathBuf>,
+) -> Result<PathBuf, String> {
+    let mut failure = CLI_UNAVAILABLE;
+    for binary in candidates {
+        match probe_acp_support(&binary).await {
+            AcpSupport::Supported => return Ok(binary),
+            AcpSupport::Unavailable => {}
+            AcpSupport::TimedOut => {
+                crate::modules::logger::log_warn(&format!(
+                    "[Wakeup ACP] CLI capability probe (agy acp --help) timed out after {} ms",
+                    PROBE_TIMEOUT.as_millis(),
+                ));
+                failure = CLI_PROBE_TIMEOUT;
+            }
         }
     }
-    Err(CLI_UNAVAILABLE.into())
+    Err(failure.into())
 }
 
 pub(super) async fn wake(
@@ -114,7 +142,7 @@ pub(super) async fn wake(
         cancel,
         tokio::time::timeout(
             Duration::from_secs(15),
-            antigravity_proxy::launch_url(&account_id),
+            antigravity_proxy::launch_proxy(&account_id),
         ),
     )
     .await?
@@ -123,7 +151,7 @@ pub(super) async fn wake(
         cancel,
         tokio::task::spawn_blocking(move || {
             let account = account::load_account(&account_id)?;
-            if account.pending_oauth || account.token.refresh_token.trim().is_empty() {
+            if account.require_saved_login().is_err() {
                 return Err(AUTH_REQUIRED.into());
             }
             let temp = tempfile::Builder::new()
@@ -132,14 +160,16 @@ pub(super) async fn wake(
                 .map_err(|error| error.to_string())?;
             std::fs::create_dir(temp.path().join("workspace"))
                 .map_err(|error| error.to_string())?;
-            let (client_id, client_secret, _) =
-                oauth::oauth_client_config(account.token.oauth_client_key.as_deref())?;
-            write_antigravity_acp_profile(
-                &temp.path().join("profile"),
-                &account,
-                client_id,
-                client_secret,
-            )?;
+            std::fs::create_dir_all(temp.path().join("profile/antigravity-acp/tmp"))
+                .map_err(|error| error.to_string())?;
+            let dir = temp.path().join("profile/antigravity-acp");
+            crate::modules::antigravity_credential::write_cli_profile_token(&dir, &account)
+                .map_err(|error| error.to_string())?;
+            std::fs::write(
+                dir.join("settings.json"),
+                r#"{"auth":{"type":"oauth-personal"}}"#,
+            )
+            .map_err(|error| error.to_string())?;
             Ok::<_, String>((temp, account.email))
         }),
     )
@@ -148,7 +178,9 @@ pub(super) async fn wake(
     let profile = temp.path().join("profile");
     let cwd = temp.path().join("workspace");
     let tmp = profile.join("antigravity-acp/tmp");
-    let mut command = command(&binary);
+    let mut command = antigravity_background::command_with_pid(&binary)
+        .map_err(|_| PROCESS_FAILED.to_string())?;
+    configure_acp_command(&mut command);
     command
         .arg("--gemini-dir")
         .arg(&profile)
@@ -159,8 +191,6 @@ pub(super) async fn wake(
             "--sandbox",
         ])
         .current_dir(&cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
         .env("GEMINI_HOME", &profile)
         .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
         .env(FORCE_PROFILE_TOKEN, "1")
@@ -185,17 +215,19 @@ pub(super) async fn wake(
     }
     #[cfg(windows)]
     command.env("TEMP", &tmp).env("TMP", &tmp);
-    if let Some(pairs) =
-        crate::commands::account::cli_launch::antigravity_cli_proxy_pairs(proxy.as_deref())
-    {
+    if let Some(pairs) = crate::commands::account::cli_launch::antigravity_cli_proxy_pairs(&proxy) {
         command.envs(pairs);
     }
 
-    let mut child = command.spawn().map_err(|_| PROCESS_FAILED.to_string())?;
-    let pid = child.id().ok_or(PROCESS_FAILED)?;
+    let mut child = antigravity_background::spawn(command, antigravity_background::Input::Piped)
+        .await
+        .map_err(|_| PROCESS_FAILED.to_string())?;
     let mut input = child.stdin.take().ok_or(PROCESS_FAILED)?;
     let mut output = BufReader::new(child.stdout.take().ok_or(PROCESS_FAILED)?).lines();
     let conversation = async {
+        let pid = antigravity_background::child_pid(&mut child)
+            .await
+            .map_err(|_| PROCESS_FAILED.to_string())?;
         request(&mut input, &mut output, 1, "initialize", json!({
             "protocolVersion": 1,
             "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
@@ -400,4 +432,133 @@ async fn request(
         return Err(error.into());
     }
     Err(PROCESS_FAILED.into())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    fn fake_agy_cli(directory: &Path, name: &str, script: &str) -> PathBuf {
+        let path = directory.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn hanging_acp_probe_reports_timeout_instead_of_missing_cli() {
+        let directory = tempfile::tempdir().unwrap();
+        let hanging = fake_agy_cli(directory.path(), "agy-hanging", "exec /bin/sleep 30");
+        assert_eq!(
+            resolve_candidates([hanging]).await.unwrap_err(),
+            "WAKEUP_ACP_PROBE_TIMEOUT"
+        );
+    }
+
+    #[tokio::test]
+    async fn hanging_acp_probe_still_allows_a_supported_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let hanging = fake_agy_cli(directory.path(), "agy-hanging", "exec /bin/sleep 30");
+        let supported = fake_agy_cli(
+            directory.path(),
+            "agy-managed",
+            "echo '--gemini-dir --app-data-dir --include-default-customizations --sandbox' >&2",
+        );
+        assert_eq!(
+            resolve_candidates([hanging, supported.clone()])
+                .await
+                .unwrap(),
+            supported
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_or_unsupported_acp_keeps_the_cli_unavailable_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let unsupported =
+            fake_agy_cli(directory.path(), "agy-unsupported", "echo 'no ACP options'");
+        assert_eq!(resolve_candidates([]).await.unwrap_err(), CLI_UNAVAILABLE);
+        assert_eq!(
+            resolve_candidates([directory.path().join("agy-missing")])
+                .await
+                .unwrap_err(),
+            CLI_UNAVAILABLE
+        );
+        assert_eq!(
+            resolve_candidates([unsupported]).await.unwrap_err(),
+            CLI_UNAVAILABLE
+        );
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+
+    #[test]
+    fn model_selection_keeps_cli_reasoning_level_without_substituting_models() {
+        let session = json!({"configOptions":[{"type":"select","id":"model","options":[
+            {"options":[{"value":"gemini-4-neon"}]}
+        ]}]});
+        let (method, params) = model_selection(&session, "s", "gemini-4-neon-high").unwrap();
+        assert_eq!(method, "session/set_config_option");
+        assert_eq!(params["value"], "gemini-4-neon-high");
+        assert!(model_selection(&session, "s", "missing-model").is_err());
+    }
+
+    #[tokio::test]
+    async fn prompt_uses_only_matching_session_and_rejects_interactive_tools() {
+        let mut input = Vec::new();
+        let mut reply = String::new();
+        let stream = concat!(
+            r#"{"method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"ignore"}}}}"#,
+            "\n",
+            r#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"ok"}}}}"#,
+            "\n",
+            r#"{"id":5,"result":{"stopReason":"end_turn"}}"#,
+            "\n",
+            r#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call"}}}"#,
+            "\n",
+        );
+        let mut output = BufReader::new(stream.as_bytes()).lines();
+        let result = request(
+            &mut input,
+            &mut output,
+            5,
+            "session/prompt",
+            json!({"sessionId":"s"}),
+            Some(("s", &mut reply)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, "ok");
+        assert_eq!(result["stopReason"], "end_turn");
+        let sent: Value = serde_json::from_slice(&input).unwrap();
+        assert_eq!(sent["method"], "session/prompt");
+        assert_eq!(
+            request(
+                &mut input,
+                &mut output,
+                6,
+                "session/prompt",
+                json!({}),
+                None
+            )
+            .await
+            .unwrap_err(),
+            INTERACTIVE
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_wakeup_does_not_start_a_cli() {
+        let (_sender, cancel) = watch::channel(true);
+        assert_eq!(
+            wake("missing", "missing", "hi", Some(&cancel))
+                .await
+                .unwrap_err(),
+            super::super::wakeup_cancelled_error()
+        );
+    }
 }

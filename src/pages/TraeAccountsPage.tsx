@@ -1,3 +1,6 @@
+import { AccountGuide, EmptyGuide } from '../components/account-guide/AccountGuide';
+import { AccountCard } from '../components/platform/AccountAppearance';
+import { ExternalAuthorizationAction } from '../components/authorization/ExternalAuthorizationAction';
 import { AccountOverviewToolbar } from '../components/AccountOverviewToolbar';
 import { ProviderAccountProxyButton } from '../components/codex/ProviderAccountProxyButton';
 import { isProviderProxyPlatform } from '../utils/proxyManagementNavigation';
@@ -56,6 +59,7 @@ import { useTraeAccountStore } from '../stores/useTraeAccountStore';
 import * as traeService from '../services/traeService';
 import type { TraePlatformId } from '../services/traeService';
 import type { TraeAccount } from '../types/trae';
+import { getTraePlanPresentation } from '../presentation/editorPlanBadge';
 import {
   getTraeAccountDisplayEmail,
   getTraeAccountDisplayName,
@@ -63,8 +67,6 @@ import {
   getTraeCreditCategoryGroups,
   getTraeLoginProvider,
   getTraePlanBadge,
-  getTraePlanBadgeClass,
-  getTraePlanDisplayName,
   getTraeUsage,
   hasTraeQuotaData,
   isTraeCnAccountPlatform,
@@ -397,7 +399,6 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
     oauthSupportsManualCallback,
     handleCopyOauthUrl,
     handleRetryOauth,
-    handleOpenOauthUrl,
     handleSubmitOauthCallbackUrl,
     isFlowNoticeCollapsed,
     setIsFlowNoticeCollapsed,
@@ -843,11 +844,6 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
     [resolveDisplayEmail],
   );
 
-  const resolvePlanLabel = useCallback(
-    (account: TraeAccount) => getTraePlanDisplayName(account),
-    [],
-  );
-
   const renderCompactQuota = useCallback(
     (quota: TraeQuotaSummary, variant: 'card' | 'table' = 'card') => {
       const labelClass = variant === 'table' ? 'quota-name' : 'quota-label';
@@ -910,17 +906,29 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
   // CN 积分账号按 CodeBuddy CN 的积分分组组件渲染；CN 遗留 fast_request/unknown 及国际站沿用紧凑配额卡
   const renderAccountQuota = useCallback(
     (account: TraeAccount, variant: 'card' | 'table') => {
-      if (isCnAccount(account) && getTraeUsage(account).usageModel === 'credits') {
-        return (
-          <CodeBuddyQuotaCategoryList
-            groups={getTraeCreditCategoryGroups(
-              account,
-              t as (key: string, defaultValue?: string) => string,
-            )}
-            formatNumber={formatNumber}
-            formatDateTime={formatTraeCreditDateTime}
-          />
-        );
+      if (isCnAccount(account)) {
+        const usage = getTraeUsage(account);
+        if (usage.usageModel === 'credits') {
+          const remaining = usage.creditsUnlimited
+            ? t('common.shared.quota.unlimited')
+            : formatNumber(usage.creditsRemaining);
+          return (
+            <div className="workbuddy-credits-summary">
+              <div className="workbuddy-credit-balance-value">
+                <span>{t('workbuddy.credits.total')}</span>
+                <strong>{remaining}</strong>
+              </div>
+              <CodeBuddyQuotaCategoryList
+                groups={getTraeCreditCategoryGroups(
+                  account,
+                  t as (key: string, defaultValue?: string) => string,
+                )}
+                formatNumber={formatNumber}
+                formatDateTime={formatTraeCreditDateTime}
+              />
+            </div>
+          );
+        }
       }
       if (!hasTraeQuotaData(account)) {
         return <div className="quota-empty">{t('common.shared.quota.noData', '暂无配额数据')}</div>;
@@ -936,8 +944,7 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
         const displayName = resolveDisplayName(account);
         const displayEmail = resolveDisplayEmail(account);
         const showDisplayEmail = displayEmail !== 'unknown' && displayEmail !== displayName;
-        const planLabel = resolvePlanLabel(account);
-        const planClass = getTraePlanBadgeClass(planLabel);
+        const { label: planLabel, className: planClass } = getTraePlanPresentation(account);
         const accountTags = (account.tags || []).map((tag) => tag.trim()).filter(Boolean);
         const visibleTags = accountTags.slice(0, 2);
         const moreTagCount = Math.max(0, accountTags.length - visibleTags.length);
@@ -950,7 +957,7 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
         const quotaError = account.quota_query_last_error?.trim();
 
         return (
-          <div
+          <AccountCard
             key={groupKey ? `${groupKey}-${account.id}` : account.id}
             className={`ghcp-account-card ${isCurrent ? 'current' : ''} ${isSelected ? 'selected' : ''}`}
           >
@@ -966,7 +973,7 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
                 {maskAccountText(displayName)}
               </span>
               {planLabel && planLabel !== 'UNKNOWN' && (
-                <span className={`tier-badge ${planClass} raw-value`}>{planLabel}</span>
+                <span className={`tier-badge ${planClass} raw-value`} title={planLabel}>{planLabel}</span>
               )}
               {isCurrent && (
                 <span className="current-tag">{t('accounts.status.current', '当前')}</span>
@@ -1022,7 +1029,7 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
               <div className="card-actions">
                 <button
                   className="card-action-btn success"
-                  onClick={() => handleInjectToVSCode?.(account.id)}
+                  data-guide-use={account.id} onClick={() => handleInjectToVSCode?.(account.id)}
                   disabled={injecting === account.id}
                   title={t('dashboard.switch', '切换')}
                 >
@@ -1031,6 +1038,13 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
                   ) : (
                     <Play size={14} />
                   )}
+                </button>
+                <button
+                  className="card-action-btn"
+                  onClick={() => openTagModal(account.id)}
+                  title={t('accounts.editTags', '编辑标签')}
+                >
+                  <Tag size={14} />
                 </button>
                 <button
                   className="card-action-btn"
@@ -1043,34 +1057,25 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
                     className={refreshing === account.id ? 'loading-spinner' : ''}
                   />
                 </button>
-                <ResponsiveDisclosure variant="card">
-                  <button
-                    className="card-action-btn"
-                    onClick={() => openTagModal(account.id)}
-                    title={t('accounts.editTags', '编辑标签')}
-                  >
-                    <Tag size={14} />
-                  </button>
-                  <button
-                    className="card-action-btn export-btn"
-                    onClick={() =>
-                      handleExportByIds([account.id], resolveSingleExportBaseName(account))
-                    }
-                    title={t('common.shared.export.title', '导出')}
-                  >
-                    <Upload size={14} />
-                  </button>
-                  <button
-                    className="card-action-btn danger"
-                    onClick={() => handleDelete(account.id)}
-                    title={t('common.delete', '删除')}
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                </ResponsiveDisclosure>
+                <button
+                  className="card-action-btn export-btn"
+                  onClick={() =>
+                    handleExportByIds([account.id], resolveSingleExportBaseName(account))
+                  }
+                  title={t('common.shared.export.title', '导出')}
+                >
+                  <Upload size={14} />
+                </button>
+                <button
+                  className="card-action-btn danger"
+                  onClick={() => handleDelete(account.id)}
+                  title={t('common.delete', '删除')}
+                >
+                  <Trash2 size={14} />
+                </button>
               </div>
             </div>
-          </div>
+          </AccountCard>
         );
       }),
     [
@@ -1088,7 +1093,6 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
       resolveDisplayName,
       resolveDisplayEmail,
       resolveSignedInWithText,
-      resolvePlanLabel,
       resolveSingleExportBaseName,
       selected,
       t,
@@ -1102,8 +1106,7 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
         const displayName = resolveDisplayName(account);
         const displayEmail = resolveDisplayEmail(account);
         const showDisplayEmail = displayEmail !== 'unknown' && displayEmail !== displayName;
-        const planLabel = resolvePlanLabel(account);
-        const planClass = getTraePlanBadgeClass(planLabel);
+        const { label: planLabel, className: planClass } = getTraePlanPresentation(account);
         const accountTags = (account.tags || []).map((tag) => tag.trim()).filter(Boolean);
         const visibleTags = accountTags.slice(0, 3);
         const moreTagCount = Math.max(0, accountTags.length - visibleTags.length);
@@ -1130,7 +1133,7 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
                     {maskAccountText(displayName)}
                   </span>
                   {planLabel && planLabel !== 'UNKNOWN' && (
-                    <span className={`tier-badge ${planClass} raw-value`}>{planLabel}</span>
+                    <span className={`tier-badge ${planClass} raw-value`} title={planLabel}>{planLabel}</span>
                   )}
                   {isCurrent && (
                     <span className="mini-tag current">{t('accounts.status.current', '当前')}</span>
@@ -1185,7 +1188,7 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
               <div className="action-buttons">
                 <button
                   className="action-btn success"
-                  onClick={() => handleInjectToVSCode?.(account.id)}
+                  data-guide-use={account.id} onClick={() => handleInjectToVSCode?.(account.id)}
                   disabled={injecting === account.id}
                   title={t('dashboard.switch', '切换')}
                 >
@@ -1251,7 +1254,6 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
       resolveDisplayName,
       resolveDisplayEmail,
       resolveSignedInWithText,
-      resolvePlanLabel,
       resolveSingleExportBaseName,
       selected,
       t,
@@ -1497,7 +1499,7 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
             </div>
 
             <div className="toolbar-right">
-              <button
+              <button data-guide-add
                 className="btn btn-primary icon-only"
                 onClick={() => openAddModal('oauth')}
                 title={t('common.shared.addAccount')}
@@ -1505,6 +1507,9 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
               >
                 <Plus size={14} />
               </button>
+              <AccountGuide platform={platformId} ready={page.guideReady}
+                accounts={accounts} currentId={currentAccountId} items={filteredAccounts} pagination={pagination}
+                open={showAddModal} close={closeAddModal} busy={addStatus === 'loading'} />
               <button
                 className="btn btn-secondary icon-only"
                 onClick={handleRefreshAll}
@@ -1577,6 +1582,7 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
             <AccountSelectionToolbar
               selectedCount={selected.size}
               allSelected={isAllPaginatedSelected}
+              hasSelectedInScope={paginatedIds.some((id) => selected.has(id))}
               disabled={paginatedIds.length === 0}
               onToggleSelectAll={() => toggleSelectAll(paginatedIds)}
               onClearSelection={() => toggleSelectAll(Array.from(selected))}
@@ -1617,6 +1623,7 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
                   <Plus size={16} />
                   {t('common.shared.addAccount')}
                 </button>
+                <EmptyGuide platform={platformId} />
                 <button
                   className="btn btn-secondary"
                   onClick={() =>
@@ -1751,7 +1758,7 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
                   </button>
                 </div>
 
-                <div className="modal-tabs">
+                <div data-guide-methods className="modal-tabs">
                   <button
                     className={`modal-tab ${addTab === 'oauth' ? 'active' : ''}`}
                     onClick={() => openAddModal('oauth')}
@@ -1814,10 +1821,7 @@ export function TraeAccountsPage({ platformId = 'trae' }: TraeAccountsPageProps)
                               })}
                             </p>
                           )}
-                          <button className="btn btn-primary btn-full" onClick={handleOpenOauthUrl}>
-                            <Globe size={16} />
-                            {t('common.shared.oauth.openBrowser', '在浏览器中打开')}
-                          </button>
+                          <ExternalAuthorizationAction platform={platformId} url={oauthUrl} />
                           {oauthSupportsManualCallback && (
                             <div className="oauth-link">
                               <label>{t('common.shared.oauth.manualCallbackLabel', '手动输入回调地址')}</label>
